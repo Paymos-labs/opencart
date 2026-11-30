@@ -33,7 +33,10 @@ final class RefundTestDb
     {
         $this->tables = array('paymos_refund_intent' => array(), 'paymos_refund_installation' => array(),
             'paymos_refund_projection' => array(), 'order_history' => array(), 'order' => array(array_merge(opencart_order(), array(
-                'store_id' => '0', 'order_status_id' => '5', 'payment_code' => 'paymos.paymos', 'currency_value' => '1.00000000',
+                'store_id' => '0', 'order_status_id' => '5',
+                // Real OpenCart 4 oc_order schema: JSON `payment_method`, NO `payment_code` column.
+                'payment_method' => json_encode(array('name' => 'Pay with stablecoins', 'code' => 'paymos.paymos')),
+                'currency_value' => '1.00000000',
                 'refunded_amount' => '0', 'stock' => 17,
             ))));
     }
@@ -197,15 +200,26 @@ final class RefundTestNative implements PaymosOpenCart\OpenCartAdapterInterface
     public function getOrder($orderId) { return $this->db->tables['order'][0]; }
     public function orderAmount(array $order) { return PaymosOpenCart\OrderAmount::inOrderCurrency($order, new FakeOpenCartCurrency()); }
     public function log($message, array $context = array()) { $this->logs[] = array($message, $context); }
-    public function addOrderHistory($orderId, $status, $comment, $notify = false)
+    public function addOrderHistory($orderId, $status, $comment, $notify = false, $override = false)
     {
         assertTrueValue($this->db->transaction, 'History must share the native transaction.');
         assertSameValue((int) $this->db->tables['order'][0]['order_status_id'], $status, 'Business status must remain paid.');
         assertSameValue(false, $notify, 'Native notification must be suppressed.');
-        $this->calls[] = array($orderId, $status, $comment, $notify);
+        assertSameValue(true, $override, 'Refund internal notes must pass override=true to bypass fraud override.');
+        $this->calls[] = array($orderId, $status, $comment, $notify, $override);
         if ($this->touchDate) { $this->db->tables['order'][0]['date_modified'] = '2026-01-01 00:00:00'; }
         $this->db->tables['order_history'][] = array('order_history_id' => count($this->db->tables['order_history']) + 1,
             'order_id' => $orderId, 'order_status_id' => $status, 'comment' => $comment, 'notify' => 0);
+    }
+
+    public function hasOrderHistoryNote($orderId, $comment)
+    {
+        foreach ($this->db->tables['order_history'] as $row) {
+            if ((int) $row['order_id'] === (int) $orderId && (string) $row['comment'] === (string) $comment) {
+                return true;
+            }
+        }
+        return false;
     }
 }
 
@@ -424,7 +438,7 @@ function test_opencart_refund_rejects_partial_inputs_and_native_ambiguity_before
         }, 'mode_and_token_only');
         assertSameValue(0, count($f['server']->posts()), 'Caller-controlled financial fields cannot reach POST.');
     }
-    foreach (array('store_id' => '7', 'payment_code' => 'cod.cod', 'total' => '99', 'order_status_id' => '7',
+    foreach (array('store_id' => '-1', 'payment_method' => json_encode(array('name' => 'Cash On Delivery', 'code' => 'cod.cod')), 'total' => '99', 'order_status_id' => '7',
         'refunded_amount' => '1', 'currency_value' => '0') as $field => $value) {
         $f = opencart_refund_fixture();
         $f['db']->tables['order'][0][$field] = $value;

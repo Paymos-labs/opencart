@@ -59,6 +59,7 @@ require __DIR__ . '/ReconcilerTest.php';
 require __DIR__ . '/InstallerTest.php';
 require __DIR__ . '/RefundAdapterTest.php';
 require __DIR__ . '/NativeRefundGuardTest.php';
+require __DIR__ . '/ControllerAndRegressionTest.php';
 
 $count = 0;
 
@@ -80,20 +81,40 @@ if (!is_file(__DIR__ . '/refund-panel.cjs')) {
     throw new RuntimeException('Missing the refund panel JavaScript check script.');
 }
 
-$template = file_get_contents(PAYMOS_OPENCART_PLUGIN_DIR . 'admin/view/template/payment/paymos.twig');
-preg_match_all('~<script\b[^>]*>(.*?)</script>~s', $template, $scripts);
-$urls = array('refund_panel', 'refund_submit', 'reconcile', 'connect_start', 'connect_poll');
-foreach (array('en-gb', 'ru-ru', 'de-de', 'es-es', 'tr-tr', 'zh-cn') as $locale) {
-    $_ = array();
-    require PAYMOS_OPENCART_PLUGIN_DIR . 'admin/language/' . $locale . '/payment/paymos.php';
-    $labels = $_;
-    preg_replace_callback('~{{\s*(\w+)(?:\|escape\(\'js\'\))?\s*}}~', static function ($match) use ($labels, $urls) {
-        $key = $match[1];
-        if (!in_array($key, $urls, true) && (!isset($labels[$key]) || $labels[$key] === '')) {
-            throw new RuntimeException('Missing template translation: ' . $key);
+$templates = array(
+    array(
+        'template' => PAYMOS_OPENCART_PLUGIN_DIR . 'admin/view/template/payment/paymos.twig',
+        'langDir' => PAYMOS_OPENCART_PLUGIN_DIR . 'admin/language/',
+        'urls' => array('refund_panel', 'refund_submit', 'reconcile', 'connect_start', 'connect_poll'),
+    ),
+    array(
+        'template' => PAYMOS_OPENCART_PLUGIN_DIR . 'catalog/view/template/payment/paymos.twig',
+        'langDir' => PAYMOS_OPENCART_PLUGIN_DIR . 'catalog/language/',
+        'urls' => array('action'),
+    ),
+);
+foreach ($templates as $spec) {
+    $template = file_get_contents($spec['template']);
+    preg_match_all('~<script\b[^>]*>(.*?)</script>~s', $template, $scripts);
+    $scriptBody = implode("\n", $scripts[1]);
+    preg_match_all('~{{\s*([^}]+?)\s*}}~', $scriptBody, $allMatches);
+    foreach ($allMatches[1] as $expr) {
+        if (!preg_match("~^(\w+)\|escape\('js'\)$~", trim($expr))) {
+            throw new RuntimeException('Unescaped JS template expression in ' . $spec['template'] . ': ' . $expr);
         }
-        return '';
-    }, implode("\n", $scripts[1]));
+    }
+    foreach (array('en-gb', 'ru-ru', 'de-de', 'es-es', 'tr-tr', 'zh-cn') as $locale) {
+        $_ = array();
+        require $spec['langDir'] . $locale . '/payment/paymos.php';
+        $labels = $_;
+        preg_replace_callback("~{{\s*(\w+)\|escape\('js'\)\s*}}~", static function ($match) use ($labels, $spec, $locale) {
+            $key = $match[1];
+            if (!in_array($key, $spec['urls'], true) && (!isset($labels[$key]) || $labels[$key] === '')) {
+                throw new RuntimeException('Missing template translation (' . $locale . '): ' . $key);
+            }
+            return '';
+        }, $scriptBody);
+    }
 }
 
 echo "OK {$count} tests\n";

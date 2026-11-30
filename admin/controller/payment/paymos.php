@@ -14,6 +14,7 @@ class Paymos extends \Opencart\System\Engine\Controller
     {
         if ($this->user->hasPermission('modify', 'extension/paymos/payment/paymos')) {
             $this->registerRefundGuards();
+            $this->registerMaintenanceBypass();
             try {
                 $this->registerRefundCron();
             } catch (\Throwable $error) {
@@ -41,13 +42,15 @@ class Paymos extends \Opencart\System\Engine\Controller
             'href' => $this->url->link('extension/paymos/payment/paymos', 'user_token=' . $this->session->data['user_token']),
         ];
 
-        $data['save'] = $this->url->link('extension/paymos/payment/paymos.save', 'user_token=' . $this->session->data['user_token']);
-        $data['reconcile'] = $this->url->link('extension/paymos/payment/paymos.reconcile', 'user_token=' . $this->session->data['user_token']);
-        $data['refund_panel'] = $this->url->link('extension/paymos/payment/paymos.refundPanel', 'user_token=' . $this->session->data['user_token']);
-        $data['refund_submit'] = $this->url->link('extension/paymos/payment/paymos.refund', 'user_token=' . $this->session->data['user_token']);
-        $data['connect_start'] = $this->url->link('extension/paymos/payment/paymos.connectStart', 'user_token=' . $this->session->data['user_token']);
-        $data['connect_poll'] = $this->url->link('extension/paymos/payment/paymos.connectPoll', 'user_token=' . $this->session->data['user_token']);
-        $data['back'] = $this->url->link('marketplace/extension', 'user_token=' . $this->session->data['user_token'] . '&type=payment');
+        $tokenParam = 'user_token=' . $this->session->data['user_token'];
+        $data['save'] = $this->url->link('extension/paymos/payment/paymos.save', $tokenParam);
+        // JS fetch() URLs must pass $js = true so OpenCart does not HTML-encode `&` into `&amp;`.
+        $data['reconcile'] = $this->url->link('extension/paymos/payment/paymos.reconcile', $tokenParam, true);
+        $data['refund_panel'] = $this->url->link('extension/paymos/payment/paymos.refundPanel', $tokenParam, true);
+        $data['refund_submit'] = $this->url->link('extension/paymos/payment/paymos.refund', $tokenParam, true);
+        $data['connect_start'] = $this->url->link('extension/paymos/payment/paymos.connectStart', $tokenParam, true);
+        $data['connect_poll'] = $this->url->link('extension/paymos/payment/paymos.connectPoll', $tokenParam, true);
+        $data['back'] = $this->url->link('marketplace/extension', $tokenParam . '&type=payment');
         $data['webhook_url'] = $this->storeUrl() . '/index.php?route=extension/paymos/payment/paymos.callback';
         $data['generated_config'] = trim((string) $this->config->get('payment_paymos_credentials')) !== '';
 
@@ -74,11 +77,11 @@ class Paymos extends \Opencart\System\Engine\Controller
         $data['payment_paymos_mode'] = $data['payment_paymos_mode'] ?: 'sandbox';
         $data['payment_paymos_title'] = $data['payment_paymos_title'] ?: $this->language->get('text_title_default');
         $data['payment_paymos_button_text'] = $data['payment_paymos_button_text'] ?: $this->language->get('button_confirm');
-        $data['payment_paymos_pending_status_id'] = $data['payment_paymos_pending_status_id'] ?: 1;
-        $data['payment_paymos_confirming_status_id'] = $data['payment_paymos_confirming_status_id'] ?: 2;
-        $data['payment_paymos_paid_status_id'] = $data['payment_paymos_paid_status_id'] ?: 5;
-        $data['payment_paymos_failed_status_id'] = $data['payment_paymos_failed_status_id'] ?: 10;
-        $data['payment_paymos_cancelled_status_id'] = $data['payment_paymos_cancelled_status_id'] ?: 7;
+        $data['payment_paymos_pending_status_id'] = $data['payment_paymos_pending_status_id'] ?: \PaymosOpenCart\Config::defaultStatusId('pending');
+        $data['payment_paymos_confirming_status_id'] = $data['payment_paymos_confirming_status_id'] ?: \PaymosOpenCart\Config::defaultStatusId('confirming');
+        $data['payment_paymos_paid_status_id'] = $data['payment_paymos_paid_status_id'] ?: \PaymosOpenCart\Config::defaultStatusId('paid');
+        $data['payment_paymos_failed_status_id'] = $data['payment_paymos_failed_status_id'] ?: \PaymosOpenCart\Config::defaultStatusId('failed');
+        $data['payment_paymos_cancelled_status_id'] = $data['payment_paymos_cancelled_status_id'] ?: \PaymosOpenCart\Config::defaultStatusId('cancelled');
 
         $data['header'] = $this->load->controller('common/header');
         $data['column_left'] = $this->load->controller('common/column_left');
@@ -92,38 +95,77 @@ class Paymos extends \Opencart\System\Engine\Controller
         $this->load->language('extension/paymos/payment/paymos');
         $json = [];
 
-        if (!$this->user->hasPermission('modify', 'extension/paymos/payment/paymos')) {
-            $json['error'] = $this->language->get('error_permission');
+        $guard = $this->guardAdminPost();
+        if ($guard !== null) {
+            $this->sendJson($guard['json'], $guard['status'], $guard['headers']);
+            return;
         }
 
-        if (!$json) {
-            foreach (array_keys($this->request->post) as $key) {
-                if (preg_match('/^payment_paymos_(sandbox|live)_(api_key|api_secret|project_id|webhook_secret)$/', (string) $key)) {
-                    unset($this->request->post[$key]);
-                }
-            }
-            $credentials = trim((string) $this->config->get('payment_paymos_credentials'));
-            if ($credentials !== '') {
-                // editSetting() replaces every value with this prefix. Preserve
-                // the opaque envelope without ever sending it through the form.
-                $this->request->post['payment_paymos_credentials'] = $credentials;
-            }
-            $this->load->model('setting/setting');
-            $this->model_setting_setting->editSetting('payment_paymos', $this->request->post);
-            $json['success'] = $this->language->get('text_success');
+        $post = is_array($this->request->post) ? $this->request->post : [];
+        $mode = strtolower(trim((string) ($post['payment_paymos_mode'] ?? 'sandbox')));
+        $toSave = [
+            'payment_paymos_status' => !empty($post['payment_paymos_status']) ? '1' : '0',
+            'payment_paymos_mode' => in_array($mode, ['sandbox', 'live'], true) ? $mode : 'sandbox',
+            'payment_paymos_title' => trim((string) ($post['payment_paymos_title'] ?? '')),
+            'payment_paymos_button_text' => trim((string) ($post['payment_paymos_button_text'] ?? '')),
+            'payment_paymos_pending_status_id' => $this->validatedStatusId($post['payment_paymos_pending_status_id'] ?? null, 'pending'),
+            'payment_paymos_confirming_status_id' => $this->validatedStatusId($post['payment_paymos_confirming_status_id'] ?? null, 'confirming'),
+            'payment_paymos_paid_status_id' => $this->validatedStatusId($post['payment_paymos_paid_status_id'] ?? null, 'paid'),
+            'payment_paymos_failed_status_id' => $this->validatedStatusId($post['payment_paymos_failed_status_id'] ?? null, 'failed'),
+            'payment_paymos_cancelled_status_id' => $this->validatedStatusId($post['payment_paymos_cancelled_status_id'] ?? null, 'cancelled'),
+            'payment_paymos_sort_order' => (int) ($post['payment_paymos_sort_order'] ?? 0),
+        ];
+
+        $this->load->model('setting/setting');
+        $existing = $this->model_setting_setting->getSetting('payment_paymos');
+        if (!is_array($existing)) {
+            $existing = [];
         }
 
-        $this->response->addHeader('Content-Type: application/json');
-        $this->response->setOutput(json_encode($json));
+        // editSetting() replaces every value with this prefix. Preserve both
+        // opaque encrypted envelopes without ever accepting them from POST,
+        // and opportunistically re-seal legacy OC 4.0.2 envelopes on save.
+        $credentials = trim((string) ($existing['payment_paymos_credentials'] ?? $this->config->get('payment_paymos_credentials')));
+        if ($credentials !== '') {
+            try {
+                $credentials = \PaymosOpenCart\EncryptionKey::migrateEnvelopeIfNeeded(
+                    $credentials,
+                    'paymos-opencart-credentials-v1',
+                    $this->legacyEncryptionKey()
+                );
+            } catch (\Throwable $migrationError) {
+                $this->log->write('[Paymos] Credential envelope migration skipped: ' . $migrationError->getMessage());
+            }
+            $toSave['payment_paymos_credentials'] = $credentials;
+        }
+
+        $connectState = trim((string) ($existing['payment_paymos_connect_state'] ?? $this->config->get('payment_paymos_connect_state')));
+        if ($connectState !== '') {
+            try {
+                $connectState = \PaymosOpenCart\EncryptionKey::migrateEnvelopeIfNeeded(
+                    $connectState,
+                    'paymos-opencart-connect-state-v1',
+                    $this->legacyEncryptionKey()
+                );
+            } catch (\Throwable $migrationError) {
+                $this->log->write('[Paymos] Connect state envelope migration skipped: ' . $migrationError->getMessage());
+            }
+            $toSave['payment_paymos_connect_state'] = $connectState;
+        }
+
+        $this->model_setting_setting->editSetting('payment_paymos', $toSave);
+        $json['success'] = $this->language->get('text_success');
+
+        $this->sendJson($json);
     }
 
     public function connectStart(): void
     {
         $this->connectResponse(function (): array {
             // The admin page posts its own URL so approval can return the merchant to it.
-            // Paymos drops it unless it shares an origin with the store URL.
+            // OpenCart's Request::clean() HTML-escapes `&` to `&amp;`; decode before forwarding.
             $returnUrl = isset($this->request->post['paymos_return_url'])
-                ? (string) $this->request->post['paymos_return_url']
+                ? html_entity_decode((string) $this->request->post['paymos_return_url'], ENT_QUOTES, 'UTF-8')
                 : '';
             $state = $this->connectClient()->start('opencart', $this->sourceUrl(), $returnUrl);
             $this->saveProtected('payment_paymos_connect_state', array(
@@ -169,26 +211,30 @@ class Paymos extends \Opencart\System\Engine\Controller
     public function reconcile(): void
     {
         $this->load->language('extension/paymos/payment/paymos');
-        $json = [];
 
-        if (!$this->user->hasPermission('modify', 'extension/paymos/payment/paymos')) {
-            $json['error'] = $this->language->get('error_permission');
+        $guard = $this->guardAdminPost();
+        if ($guard !== null) {
+            $this->sendJson($guard['json'], $guard['status'], $guard['headers']);
+            return;
         }
 
-        if (!$json) {
+        try {
             \PaymosOpenCart\Migrations::ensure($this->db);
+            $settings = $this->settings();
             $result = (new \PaymosOpenCart\Reconciler(
                 new \PaymosOpenCart\InvoiceStore($this->db),
                 new \PaymosOpenCart\OpenCartAdapter($this->registry),
                 null,
-                \PaymosOpenCart\RefundAdapter::fromRegistry($this->registry, $this->settings())
-            ))->runDetailed($this->settings());
+                \PaymosOpenCart\RefundAdapter::fromRegistry($this->registry, $settings)
+            ))->runDetailed($settings);
 
             $json = self::reconcileResponse($result, $this->language->get('text_reconcile_success'));
+        } catch (\Throwable $error) {
+            $this->log->write('[Paymos] Reconcile failed: ' . $error->getMessage());
+            $json = ['error' => $error->getMessage() !== '' ? $error->getMessage() : 'Paymos reconcile failed.'];
         }
 
-        $this->response->addHeader('Content-Type: application/json');
-        $this->response->setOutput(json_encode($json));
+        $this->sendJson($json);
     }
 
     public static function reconcileResponse(array $result, string $successTemplate): array
@@ -218,7 +264,9 @@ class Paymos extends \Opencart\System\Engine\Controller
             defined('VERSION') ? (string) VERSION : ''
         );
         if ($installed) {
+            $this->seedDefaultSettings();
             $this->registerRefundGuards();
+            $this->registerMaintenanceBypass();
             try {
                 $this->registerRefundCron();
             } catch (\Throwable $error) {
@@ -237,6 +285,7 @@ class Paymos extends \Opencart\System\Engine\Controller
         \PaymosOpenCart\Installer::uninstall($this->db);
         $this->load->model('setting/event');
         \PaymosOpenCart\Installer::unregisterRefundGuards($this->model_setting_event);
+        $this->unregisterMaintenanceBypass();
     }
 
     public function refundPanel(): void
@@ -269,9 +318,8 @@ class Paymos extends \Opencart\System\Engine\Controller
                 $this->registerRefundCron();
             }
             $adapter = \PaymosOpenCart\RefundAdapter::fromRegistry($this->registry, $this->settings());
-            $storeId = (int) $this->config->get('config_store_id');
-            $json['success'] = $write ? $adapter->publicState($adapter->submit((int) $orderId, $storeId, $this->request->post))
-                : $adapter->panel((int) $orderId, $storeId);
+            $json['success'] = $write ? $adapter->publicState($adapter->submit((int) $orderId, null, $this->request->post))
+                : $adapter->panel((int) $orderId, null);
         } catch (\Throwable $error) {
             $this->log->write('[Paymos] Refund action failed: ' . $error->getMessage());
             $json = array('error' => \PaymosOpenCart\NativeRefundGuard::ERROR_MESSAGE, 'reason' => 'refund_action_unavailable');
@@ -291,6 +339,140 @@ class Paymos extends \Opencart\System\Engine\Controller
     {
         $this->load->model('setting/event');
         \PaymosOpenCart\Installer::registerRefundGuards($this->model_setting_event);
+    }
+
+    private function registerMaintenanceBypass(): void
+    {
+        try {
+            $this->load->model('setting/event');
+            $startup = $this->loadStartupModel();
+            \PaymosOpenCart\Installer::registerMaintenanceBypass($this->model_setting_event, $startup);
+        } catch (\Throwable $error) {
+            $this->log->write('[Paymos] Maintenance bypass registration failed: ' . $error->getMessage());
+        }
+    }
+
+    private function unregisterMaintenanceBypass(): void
+    {
+        try {
+            $this->load->model('setting/event');
+            $startup = $this->loadStartupModel();
+            \PaymosOpenCart\Installer::unregisterMaintenanceBypass($this->model_setting_event, $startup);
+        } catch (\Throwable $error) {
+            $this->log->write('[Paymos] Maintenance bypass cleanup failed: ' . $error->getMessage());
+        }
+    }
+
+    /**
+     * @return object|null
+     */
+    private function loadStartupModel()
+    {
+        try {
+            $this->load->model('setting/startup');
+            return is_object($this->model_setting_startup) ? $this->model_setting_startup : null;
+        } catch (\Throwable $error) {
+            return null;
+        }
+    }
+
+    private function seedDefaultSettings(): void
+    {
+        try {
+            $this->load->model('setting/setting');
+            $existing = $this->model_setting_setting->getSetting('payment_paymos');
+            if (!is_array($existing)) {
+                $existing = [];
+            }
+            $defaults = [
+                'payment_paymos_mode' => 'sandbox',
+                'payment_paymos_pending_status_id' => \PaymosOpenCart\Config::defaultStatusId('pending'),
+                'payment_paymos_confirming_status_id' => \PaymosOpenCart\Config::defaultStatusId('confirming'),
+                'payment_paymos_paid_status_id' => \PaymosOpenCart\Config::defaultStatusId('paid'),
+                'payment_paymos_failed_status_id' => \PaymosOpenCart\Config::defaultStatusId('failed'),
+                'payment_paymos_cancelled_status_id' => \PaymosOpenCart\Config::defaultStatusId('cancelled'),
+                'payment_paymos_sort_order' => 0,
+            ];
+            $changed = false;
+            foreach ($defaults as $key => $value) {
+                if (!array_key_exists($key, $existing) || $existing[$key] === '' || $existing[$key] === null) {
+                    $existing[$key] = $value;
+                    $changed = true;
+                }
+            }
+            if ($changed) {
+                $this->model_setting_setting->editSetting('payment_paymos', $existing);
+            }
+        } catch (\Throwable $error) {
+            $this->log->write('[Paymos] Default settings seed failed: ' . $error->getMessage());
+        }
+    }
+
+    /**
+     * @return array{status: int, headers: array<int, string>, json: array<string, string>}|null
+     */
+    private function guardAdminPost(): ?array
+    {
+        $method = isset($this->request->server['REQUEST_METHOD'])
+            ? strtoupper((string) $this->request->server['REQUEST_METHOD'])
+            : '';
+        if ($method !== 'POST') {
+            return [
+                'status' => 405,
+                'headers' => ['Allow: POST'],
+                'json' => ['error' => 'Method not allowed.'],
+            ];
+        }
+
+        $deniedMessage = is_object($this->language) && method_exists($this->language, 'get')
+            ? trim((string) $this->language->get('error_permission'))
+            : '';
+        if ($deniedMessage === '' || $deniedMessage === 'error_permission') {
+            $deniedMessage = 'Access denied.';
+        }
+
+        $sessionToken = isset($this->session->data['user_token']) && is_string($this->session->data['user_token'])
+            ? $this->session->data['user_token']
+            : '';
+        $requestToken = isset($this->request->get['user_token']) && is_string($this->request->get['user_token'])
+            ? $this->request->get['user_token']
+            : '';
+        if (!$this->user->hasPermission('modify', 'extension/paymos/payment/paymos')
+            || $sessionToken === '' || $requestToken === ''
+            || !hash_equals($sessionToken, $requestToken)) {
+            return [
+                'status' => 200,
+                'headers' => [],
+                'json' => ['error' => $deniedMessage],
+            ];
+        }
+
+        return null;
+    }
+
+    /**
+     * @param mixed $raw
+     */
+    private function validatedStatusId($raw, string $action): int
+    {
+        if (is_scalar($raw) && preg_match('/^[1-9][0-9]*$/D', trim((string) $raw))) {
+            return (int) trim((string) $raw);
+        }
+        return \PaymosOpenCart\Config::defaultStatusId($action);
+    }
+
+    /**
+     * @param array<string, mixed> $json
+     * @param array<int, string> $headers
+     */
+    private function sendJson(array $json, int $status = 200, array $headers = []): void
+    {
+        http_response_code($status);
+        foreach ($headers as $header) {
+            $this->response->addHeader($header);
+        }
+        $this->response->addHeader('Content-Type: application/json');
+        $this->response->setOutput(json_encode($json));
     }
 
     /**
@@ -319,29 +501,41 @@ class Paymos extends \Opencart\System\Engine\Controller
             $settings[$key] = $this->config->get($key);
         }
 
+        $legacyKey = $this->legacyEncryptionKey();
         $settings['payment_paymos_credentials'] = $this->config->get('payment_paymos_credentials');
-        $settings['payment_paymos_encryption_key'] = $this->encryptionKey();
+        $settings['payment_paymos_encryption_key'] = $this->encryptionKeyForRead();
+        if ($legacyKey !== '') {
+            $settings['payment_paymos_legacy_encryption_key'] = $legacyKey;
+        }
 
         return $settings;
     }
 
     private function connectResponse(callable $callback): void
     {
-        $json = array();
-        if (!$this->user->hasPermission('modify', 'extension/paymos/payment/paymos')) {
-            $json['error'] = 'Access denied.';
-        } else {
+        if (is_object($this->load) && method_exists($this->load, 'language')) {
             try {
-                $json['success'] = $callback();
-            } catch (\Throwable $exception) {
-                $json['error'] = $exception->getMessage();
+                $this->load->language('extension/paymos/payment/paymos');
+            } catch (\Throwable $e) {
+                // Keep default fallback error text if language loading is unavailable.
             }
         }
-        $this->response->addHeader('Content-Type: application/json');
-        $this->response->setOutput(json_encode($json));
+        $guard = $this->guardAdminPost();
+        if ($guard !== null) {
+            $this->sendJson($guard['json'], $guard['status'], $guard['headers']);
+            return;
+        }
+
+        $json = array();
+        try {
+            $json['success'] = $callback();
+        } catch (\Throwable $exception) {
+            $json['error'] = $exception->getMessage();
+        }
+        $this->sendJson($json);
     }
 
-    private function connectClient(): \Paymos\Connect\DeviceConnectClient
+    protected function connectClient(): \Paymos\Connect\DeviceConnectClient
     {
         return new \Paymos\Connect\DeviceConnectClient('https://app.paymos.io');
     }
@@ -385,18 +579,24 @@ class Paymos extends \Opencart\System\Engine\Controller
         return $url;
     }
 
-    private function encryptionKey(): string
+    private function legacyEncryptionKey(): string
     {
-        $key = trim((string) $this->config->get('config_encryption'));
-        if ($key === '') {
-            throw new \RuntimeException('OpenCart encryption key is not configured.');
-        }
-        return $key;
+        return trim((string) $this->config->get('config_encryption'));
+    }
+
+    private function encryptionKeyForWrite(): string
+    {
+        return \PaymosOpenCart\EncryptionKey::resolveForWrite($this->legacyEncryptionKey());
+    }
+
+    private function encryptionKeyForRead(): string
+    {
+        return \PaymosOpenCart\EncryptionKey::resolveForRead($this->legacyEncryptionKey());
     }
 
     private function saveProtected(string $setting, array $payload, string $aad): void
     {
-        $encoded = \Paymos\Plugin\AesGcmEnvelope::seal($payload, $this->encryptionKey(), $aad);
+        $encoded = \Paymos\Plugin\AesGcmEnvelope::seal($payload, $this->encryptionKeyForWrite(), $aad);
         $this->load->model('setting/setting');
 
         // editValue() is a bare UPDATE and cannot insert. On a freshly installed
@@ -405,6 +605,9 @@ class Paymos extends \Opencart\System\Engine\Controller
         // Paymos connection request" forever, with no way for the merchant to
         // finish connecting. Re-saving the whole group inserts what is missing.
         $settings = $this->model_setting_setting->getSetting('payment_paymos');
+        if (!is_array($settings)) {
+            $settings = [];
+        }
         $settings[$setting] = $encoded;
         $this->model_setting_setting->editSetting('payment_paymos', $settings);
     }
@@ -412,7 +615,15 @@ class Paymos extends \Opencart\System\Engine\Controller
     private function loadProtected(string $setting, string $aad): array
     {
         $encoded = trim((string) $this->config->get($setting));
-        return $encoded === '' ? array() : \Paymos\Plugin\AesGcmEnvelope::open($encoded, $this->encryptionKey(), $aad);
+        if ($encoded === '') {
+            return array();
+        }
+        return \PaymosOpenCart\EncryptionKey::openEnvelope(
+            $encoded,
+            $aad,
+            $this->encryptionKeyForRead(),
+            $this->legacyEncryptionKey()
+        );
     }
 
     private function deleteSettingValue(string $setting): void

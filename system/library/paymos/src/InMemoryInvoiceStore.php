@@ -76,14 +76,25 @@ final class InMemoryInvoiceStore implements InvoiceStoreInterface
         }
     }
 
+    public function deletePendingIntent($externalOrderId)
+    {
+        foreach ($this->rows as $index => $row) {
+            if ((string) $row['external_order_id'] === (string) $externalOrderId
+                && (string) ($row['status'] ?? '') === GatewayCheckout::STATUS_CREATING) {
+                unset($this->rows[$index]);
+            }
+        }
+        $this->rows = array_values($this->rows);
+    }
+
     public function findUnpaidRecent($limit, $sinceTimestamp)
     {
-        $terminal = array('paid', 'paid_over', 'underpaid', 'expired', 'cancelled');
+        $excluded = array('paid', 'paid_over', 'underpaid', 'expired', 'cancelled', GatewayCheckout::STATUS_CREATING);
         $result = array();
 
         for ($i = count($this->rows) - 1; $i >= 0; $i--) {
             $row = $this->rows[$i];
-            if (in_array((string) $row['status'], $terminal, true)) {
+            if (in_array((string) $row['status'], $excluded, true)) {
                 continue;
             }
 

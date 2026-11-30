@@ -36,15 +36,58 @@ final class RefundAdapter implements NativeRefundProjectorInterface
     {
         $config = $registry->get('config');
         $settings['opencart_version'] = defined('VERSION') ? (string) VERSION : '';
-        $settings['native_store_id'] = (int) $config->get('config_store_id');
         $settings['native_paid_statuses'] = array_merge((array) $config->get('config_processing_status'), (array) $config->get('config_complete_status'));
         $query = $registry->get('db')->query('SELECT `code`, `decimal_place` FROM `' . Migrations::table('currency') . '`');
         $settings['native_currency_scales'] = array();
         foreach ($query->rows as $currency) {
-            $settings['native_currency_scales'][$currency['code']] = (int) $currency['decimal_place'];
+            $settings['native_currency_scales'][strtoupper(trim((string) $currency['code']))] = (int) $currency['decimal_place'];
         }
         return new self(new RefundIntentStore($registry->get('db')), new InvoiceStore($registry->get('db')),
             new OpenCartAdapter($registry), $settings);
+    }
+
+    /**
+     * Extract the payment method code from an OpenCart 4 order row.
+     *
+     * OpenCart 4 stores `payment_method` as a JSON object (`{"name":...,"code":"paymos.paymos"}`)
+     * on `oc_order` (or decoded array from models) and has no `payment_code` column.
+     * Falls back to `payment_code` only for legacy/synthetic fixtures.
+     *
+     * @param array<string, mixed> $order
+     */
+    public static function paymentCodeFromOrder(array $order): string
+    {
+        if (isset($order['payment_method'])) {
+            $method = $order['payment_method'];
+            if (is_string($method) && trim($method) !== '') {
+                $decoded = json_decode($method, true);
+                if (is_array($decoded)) {
+                    $method = $decoded;
+                }
+            }
+            if (is_array($method) && isset($method['code']) && is_scalar($method['code'])) {
+                return trim((string) $method['code']);
+            }
+        }
+        if (isset($order['payment_code']) && is_scalar($order['payment_code'])) {
+            return trim((string) $order['payment_code']);
+        }
+        return '';
+    }
+
+    /**
+     * @param array<string, mixed> $order
+     */
+    private static function validStoreId(array $order): ?int
+    {
+        if (!isset($order['store_id']) || !is_scalar($order['store_id'])) {
+            return null;
+        }
+        $raw = trim((string) $order['store_id']);
+        if (!preg_match('/^(?:0|[1-9][0-9]*)$/D', $raw)) {
+            return null;
+        }
+        return (int) $raw;
     }
 
     public static function assertProtectedRequest(array $server, array $get, array $session, bool $permission, bool $write): void
@@ -59,7 +102,7 @@ final class RefundAdapter implements NativeRefundProjectorInterface
         }
     }
 
-    public function submit(int $orderId, int $storeId, array $input): RefundIntent
+    public function submit(int $orderId, ?int $storeId, array $input): RefundIntent
     {
         if (array_diff(array_keys($input), array('mode', 'request_token')) || !isset($input['mode'], $input['request_token'])
             || !is_string($input['mode']) || !in_array($input['mode'], array(RefundStates::FULL, RefundStates::OVERPAYMENT), true)
@@ -102,18 +145,19 @@ final class RefundAdapter implements NativeRefundProjectorInterface
         });
     }
 
-    public function panel(int $orderId, int $storeId): array
+    public function panel(int $orderId, ?int $storeId = null): array
     {
         return $this->store->withPaymentLock('opencart:' . $orderId, function () use ($orderId, $storeId) {
             $order = $this->store->nativeOrder($orderId);
             $row = $this->invoices->findByOpenCartOrderId($orderId);
-            if ($order === null || $row === null || !isset($order['store_id']) || (int) $order['store_id'] !== $storeId
+            $orderStoreId = $order !== null ? self::validStoreId($order) : null;
+            if ($order === null || $row === null || $orderStoreId === null
                 || Config::fromSettings($this->settings)->projectIdForEnvironment($row['environment']) !== $row['project_id']) {
                 throw new \RuntimeException('refund_mapping_conflict');
             }
             $invoice = $this->client($row['environment'])->invoices()->get($row['paymos_invoice_id']);
             $this->assertInvoice($row, $invoice);
-            $summary = $this->invoiceSummary($orderId, $storeId, $invoice);
+            $summary = $this->invoiceSummary($orderId, $orderStoreId, $invoice);
             $allowed = true;
             $unavailableReason = null;
             try {
@@ -212,12 +256,15 @@ final class RefundAdapter implements NativeRefundProjectorInterface
         }
     }
 
-    private function assertMapping(RefundIntent $intent, int $storeId): void
+    private function assertMapping(RefundIntent $intent, ?int $storeId = null): void
     {
         $order = $this->store->nativeOrder($this->orderId($intent));
         $row = $this->invoices->findByOpenCartOrderId($this->orderId($intent));
-        if ($order === null || !isset($order['store_id'], $order['payment_code']) || (int) $order['store_id'] !== $storeId
-            || $order['payment_code'] !== 'paymos.paymos' || $row === null
+        $orderStoreId = $order !== null ? self::validStoreId($order) : null;
+        $draft = $intent->fullDraft();
+        if ($order === null || $orderStoreId === null
+            || self::paymentCodeFromOrder($order) !== 'paymos.paymos' || $row === null
+            || ($draft !== null && isset($draft['store_id']) && (string) $orderStoreId !== (string) $draft['store_id'])
             || $row['paymos_invoice_id'] !== $intent->invoiceId() || $row['project_id'] !== $intent->projectId()
             || $row['environment'] !== $intent->environment()
             || Config::fromSettings($this->settings)->projectIdForEnvironment($intent->environment()) !== $intent->projectId()) {
@@ -225,7 +272,7 @@ final class RefundAdapter implements NativeRefundProjectorInterface
         }
     }
 
-    private function nativeSnapshot(int $orderId, int $storeId): array
+    private function nativeSnapshot(int $orderId, ?int $storeId = null): array
     {
         if (!Installer::supports(isset($this->settings['opencart_version']) ? $this->settings['opencart_version'] : '')) {
             throw new \RuntimeException('refund_unsupported_platform');
@@ -234,8 +281,9 @@ final class RefundAdapter implements NativeRefundProjectorInterface
         $order = $this->store->nativeOrder($orderId);
         $row = $this->invoices->findByOpenCartOrderId($orderId);
         $statuses = isset($this->settings['native_paid_statuses']) ? $this->settings['native_paid_statuses'] : array();
-        if ($order === null || $row === null || !isset($order['store_id'], $order['payment_code'], $order['order_status_id'])
-            || (int) $order['store_id'] !== $storeId || $order['payment_code'] !== 'paymos.paymos'
+        $orderStoreId = $order !== null ? self::validStoreId($order) : null;
+        if ($order === null || $row === null || $orderStoreId === null || !isset($order['order_status_id'])
+            || self::paymentCodeFromOrder($order) !== 'paymos.paymos'
             || !in_array((int) $order['order_status_id'], array_map('intval', $statuses), true)
             || !in_array($row['status'], array('paid', 'paid_over'), true)
             || !isset($order['currency_value']) || !preg_match('/^(?:0|[1-9][0-9]*)(?:\.[0-9]+)?$/D', (string) $order['currency_value'])
@@ -253,7 +301,16 @@ final class RefundAdapter implements NativeRefundProjectorInterface
         if ($decimal === null || $decimal === '0') {
             throw new \RuntimeException('refund_native_amount_invalid');
         }
-        $scale = isset($this->settings['native_currency_scales'][$row['currency']]) ? (int) $this->settings['native_currency_scales'][$row['currency']] : null;
+        $currencyKey = strtoupper(trim((string) $row['currency']));
+        $scale = null;
+        if (isset($this->settings['native_currency_scales']) && is_array($this->settings['native_currency_scales'])) {
+            foreach ($this->settings['native_currency_scales'] as $code => $decimals) {
+                if (strtoupper(trim((string) $code)) === $currencyKey) {
+                    $scale = (int) $decimals;
+                    break;
+                }
+            }
+        }
         if ($scale === null || $scale < 0 || $scale > 12) {
             throw new \RuntimeException('refund_native_currency_unavailable');
         }
@@ -264,8 +321,8 @@ final class RefundAdapter implements NativeRefundProjectorInterface
         }
         $minor = ltrim($parts[0] . str_pad($fraction, $scale, '0'), '0');
         return array('invoice' => $row, 'order' => $order, 'draft' => array(
-            'amount_minor' => $minor, 'amount_decimal' => $decimal, 'currency' => strtoupper($row['currency']), 'order_id' => (string) $orderId,
-            'store_id' => (string) $storeId, 'total' => (string) $order['total'], 'currency_value' => (string) $order['currency_value'],
+            'amount_minor' => $minor, 'amount_decimal' => $decimal, 'currency' => $currencyKey, 'order_id' => (string) $orderId,
+            'store_id' => (string) $orderStoreId, 'total' => (string) $order['total'], 'currency_value' => (string) $order['currency_value'],
             'order_status_id' => (string) $order['order_status_id'], 'notify' => false, 'restock' => false,
         ));
     }
@@ -329,11 +386,11 @@ final class RefundAdapter implements NativeRefundProjectorInterface
             if ($draft !== null) {
                 $comment .= ' ' . $draft['amount_decimal'] . ' ' . $draft['currency'];
             }
-            $this->opencart->addOrderHistory($this->orderId($intent), (int) $order['order_status_id'], $comment, false);
+            $this->opencart->addOrderHistory($this->orderId($intent), (int) $order['order_status_id'], $comment, false, true);
             $histories = $this->store->markerHistories($this->orderId($intent), $this->marker($intent));
             $after = $this->store->nativeOrder($this->orderId($intent));
             $changed = $after === null;
-            foreach (array('order_id', 'store_id', 'order_status_id', 'payment_code', 'total', 'currency_code', 'currency_value', 'refunded_amount') as $field) {
+            foreach (array('order_id', 'store_id', 'order_status_id', 'payment_method', 'payment_code', 'total', 'currency_code', 'currency_value', 'refunded_amount') as $field) {
                 if (($after[$field] ?? null) !== ($order[$field] ?? null)) {
                     $changed = true;
                 }
@@ -399,7 +456,7 @@ final class RefundAdapter implements NativeRefundProjectorInterface
                 throw new \RuntimeException('refund_review_marker_conflict');
             }
             $this->opencart->addOrderHistory($this->orderId($intent), (int) $snapshot['order']['order_status_id'],
-                'Paymos refund is no longer completed and needs review. ' . $marker . ' ' . $intent->withdrawalId() . ' ' . $intent->cashState(), false);
+                'Paymos refund is no longer completed and needs review. ' . $marker . ' ' . $intent->withdrawalId() . ' ' . $intent->cashState(), false, true);
             $histories = $this->store->markerHistories($this->orderId($intent), $marker);
             if (count($histories) !== 1 || (int) $histories[0]['notify'] !== 0) {
                 throw new \RuntimeException('refund_review_history_unknown');

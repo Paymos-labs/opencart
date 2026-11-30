@@ -3,14 +3,14 @@
   <div class="page-header">
     <div class="container-fluid">
       <div class="float-end">
-        <button type="submit" form="form-paymos" data-bs-toggle="tooltip" title="{{ button_save }}" class="btn btn-primary"><i class="fa-solid fa-save"></i></button>
-        <button type="button" id="button-paymos-reconcile" data-bs-toggle="tooltip" title="{{ button_reconcile }}" class="btn btn-info"><i class="fa-solid fa-rotate"></i></button>
-        <a href="{{ back }}" data-bs-toggle="tooltip" title="{{ button_back }}" class="btn btn-light"><i class="fa-solid fa-reply"></i></a>
+        <button type="submit" form="form-paymos" data-bs-toggle="tooltip" title="{{ button_save|escape('html_attr') }}" class="btn btn-primary"><i class="fa-solid fa-save"></i></button>
+        <button type="button" id="button-paymos-reconcile" data-bs-toggle="tooltip" title="{{ button_reconcile|escape('html_attr') }}" class="btn btn-info"><i class="fa-solid fa-rotate"></i></button>
+        <a href="{{ back|escape('html_attr') }}" data-bs-toggle="tooltip" title="{{ button_back|escape('html_attr') }}" class="btn btn-light"><i class="fa-solid fa-reply"></i></a>
       </div>
-      <h1>{{ heading_title }}</h1>
+      <h1>{{ heading_title|escape }}</h1>
       <ol class="breadcrumb">
         {% for breadcrumb in breadcrumbs %}
-          <li class="breadcrumb-item"><a href="{{ breadcrumb.href }}">{{ breadcrumb.text }}</a></li>
+          <li class="breadcrumb-item"><a href="{{ breadcrumb.href|escape('html_attr') }}">{{ breadcrumb.text|escape }}</a></li>
         {% endfor %}
       </ol>
     </div>
@@ -34,11 +34,11 @@
       </div>
     </div>
     <div class="card">
-      <div class="card-header"><i class="fa-solid fa-pencil"></i> {{ text_edit }}</div>
+      <div class="card-header"><i class="fa-solid fa-pencil"></i> {{ text_edit|escape }}</div>
       <div class="card-body">
-        <form id="form-paymos" action="{{ save }}" method="post" data-oc-toggle="ajax">
+        <form id="form-paymos" action="{{ save|escape('html_attr') }}" method="post" data-oc-toggle="ajax">
           <div class="row mb-3">
-            <label class="col-sm-2 col-form-label">{{ entry_status }}</label>
+            <label class="col-sm-2 col-form-label">{{ entry_status|escape }}</label>
             <div class="col-sm-10">
               <div class="form-check form-switch form-switch-lg">
                 <input type="hidden" name="payment_paymos_status" value="0"/>
@@ -48,18 +48,18 @@
           </div>
 
           <div class="row mb-3">
-            <label for="input-mode" class="col-sm-2 col-form-label">{{ entry_mode }}</label>
+            <label for="input-mode" class="col-sm-2 col-form-label">{{ entry_mode|escape }}</label>
             <div class="col-sm-10">
               <select name="payment_paymos_mode" id="input-mode" class="form-select">
-                <option value="sandbox"{% if payment_paymos_mode == 'sandbox' %} selected{% endif %}>{{ text_sandbox }}</option>
-                <option value="live"{% if payment_paymos_mode == 'live' %} selected{% endif %}>{{ text_live }}</option>
+                <option value="sandbox"{% if payment_paymos_mode == 'sandbox' %} selected{% endif %}>{{ text_sandbox|escape }}</option>
+                <option value="live"{% if payment_paymos_mode == 'live' %} selected{% endif %}>{{ text_live|escape }}</option>
               </select>
-              <div class="form-text">{{ help_mode }}</div>
+              <div class="form-text">{{ help_mode|escape }}</div>
             </div>
           </div>
 
           <div class="row mb-3">
-            <label class="col-sm-2 col-form-label">{{ entry_credentials }}</label>
+            <label class="col-sm-2 col-form-label">{{ entry_credentials|escape }}</label>
             <div class="col-sm-10">
               <button type="button" id="button-paymos-connect" class="btn btn-primary mb-2">{{ text_paymos_connect|escape }}</button>
               <div id="paymos-connect-status" class="form-text" aria-live="polite"></div>
@@ -72,24 +72,24 @@
           </div>
 
           <div class="row mb-3">
-            <label for="input-webhook-url" class="col-sm-2 col-form-label">{{ entry_webhook_url }}</label>
+            <label for="input-webhook-url" class="col-sm-2 col-form-label">{{ entry_webhook_url|escape }}</label>
             <div class="col-sm-10">
-              <input type="text" id="input-webhook-url" value="{{ webhook_url }}" class="form-control" readonly onclick="this.select();"/>
-              <div class="form-text">{{ help_webhook_url }}</div>
+              <input type="text" id="input-webhook-url" value="{{ webhook_url|escape('html_attr') }}" class="form-control" readonly onclick="this.select();"/>
+              <div class="form-text">{{ help_webhook_url|escape }}</div>
             </div>
           </div>
 
           <div class="row mb-3">
-            <label for="input-title" class="col-sm-2 col-form-label">{{ entry_title }}</label>
+            <label for="input-title" class="col-sm-2 col-form-label">{{ entry_title|escape }}</label>
             <div class="col-sm-10">
-              <input type="text" name="payment_paymos_title" value="{{ payment_paymos_title }}" id="input-title" class="form-control"/>
+              <input type="text" name="payment_paymos_title" value="{{ payment_paymos_title|escape('html_attr') }}" id="input-title" class="form-control"/>
             </div>
           </div>
 
           <div class="row mb-3">
-            <label for="input-button-text" class="col-sm-2 col-form-label">{{ entry_button_text }}</label>
+            <label for="input-button-text" class="col-sm-2 col-form-label">{{ entry_button_text|escape }}</label>
             <div class="col-sm-10">
-              <input type="text" name="payment_paymos_button_text" value="{{ payment_paymos_button_text }}" id="input-button-text" class="form-control"/>
+              <input type="text" name="payment_paymos_button_text" value="{{ payment_paymos_button_text|escape('html_attr') }}" id="input-button-text" class="form-control"/>
             </div>
           </div>
 
@@ -102,11 +102,11 @@
           } %}
           {% for name, label in status_fields %}
             <div class="row mb-3">
-              <label for="input-{{ name }}" class="col-sm-2 col-form-label">{{ label }}</label>
+              <label for="input-{{ name|escape('html_attr') }}" class="col-sm-2 col-form-label">{{ label|escape }}</label>
               <div class="col-sm-10">
-                <select name="{{ name }}" id="input-{{ name }}" class="form-select">
+                <select name="{{ name|escape('html_attr') }}" id="input-{{ name|escape('html_attr') }}" class="form-select">
                   {% for order_status in order_statuses %}
-                    <option value="{{ order_status.order_status_id }}"{% if attribute(_context, name) == order_status.order_status_id %} selected{% endif %}>{{ order_status.name }}</option>
+                    <option value="{{ order_status.order_status_id|escape('html_attr') }}"{% if attribute(_context, name) == order_status.order_status_id %} selected{% endif %}>{{ order_status.name|escape }}</option>
                   {% endfor %}
                 </select>
               </div>
@@ -114,9 +114,9 @@
           {% endfor %}
 
           <div class="row mb-3">
-            <label for="input-sort-order" class="col-sm-2 col-form-label">{{ entry_sort_order }}</label>
+            <label for="input-sort-order" class="col-sm-2 col-form-label">{{ entry_sort_order|escape }}</label>
             <div class="col-sm-10">
-              <input type="number" name="payment_paymos_sort_order" value="{{ payment_paymos_sort_order }}" id="input-sort-order" class="form-control"/>
+              <input type="number" name="payment_paymos_sort_order" value="{{ payment_paymos_sort_order|escape('html_attr') }}" id="input-sort-order" class="form-control"/>
             </div>
           </div>
 
@@ -127,11 +127,28 @@
 </div>
 <script>
 (function () {
+  function parseJsonResponse(response) {
+    return response.json().catch(function () { return null; }).then(function (json) {
+      if (!response.ok) {
+        if (json && typeof json.error === 'string' && json.error !== '') {
+          return {error: json.error};
+        }
+        throw new Error('HTTP ' + response.status);
+      }
+      if (!json || typeof json !== 'object') {
+        throw new Error('Invalid JSON response');
+      }
+      return json;
+    });
+  }
+
   var form = document.getElementById('form-paymos-refund-order');
   var order = document.getElementById('paymos-refund-order');
   var status = document.getElementById('paymos-refund-state');
   var errorBox = document.getElementById('paymos-refund-error');
   var unavailable = document.getElementById('paymos-refund-unavailable');
+  var summaryBox = document.getElementById('paymos-refund-summary');
+  var historyBody = document.getElementById('paymos-refund-history');
   var buttons = document.querySelectorAll('[data-refund-mode]');
   var currentOrder = '';
   var pending = {};
@@ -141,6 +158,13 @@
   }
   function disable() { buttons.forEach(function (button) { button.disabled = true; }); }
   function clearError() { errorBox.textContent = ''; errorBox.hidden = true; status.textContent = ''; }
+  function resetOrderView() {
+    pending = {};
+    unavailable.textContent = '';
+    unavailable.hidden = true;
+    summaryBox.textContent = '';
+    historyBody.textContent = '';
+  }
   function showError(message) {
     if (!errorBox.hidden) return;
     errorBox.textContent = message; errorBox.hidden = false; status.textContent = '';
@@ -158,26 +182,31 @@
   }
   function load() {
     disable();
+    resetOrderView();
     var requestedOrder = currentOrder;
     return fetch('{{ refund_panel|escape('js') }}&order_id=' + encodeURIComponent(requestedOrder))
-      .then(function (response) { return response.json(); })
+      .then(parseJsonResponse)
       .then(function (json) {
         if (requestedOrder !== currentOrder) return;
-        if (json.error) { showError(json.error); return; }
+        if (json.error) { resetOrderView(); showError(json.error); return; }
         var data = json.success;
+        if (!data || typeof data !== 'object' || !data.summary || !Array.isArray(data.operations)) {
+          resetOrderView();
+          showError('{{ text_paymos_refund_load_failed|escape('js') }}');
+          return;
+        }
         var summary = data.summary;
         unavailable.textContent = data.unavailable_reason || '';
         unavailable.hidden = !data.unavailable_reason;
         pending = {};
-        var history = document.getElementById('paymos-refund-history');
-        history.textContent = '';
+        historyBody.textContent = '';
         data.operations.forEach(function (operation) {
           var row = document.createElement('tr');
           var observation = operation.observation || {};
           [operation.operation_id, operation.mode, operation.cash_state, (observation.amount || '') + ' ' + (observation.currency || '')].forEach(function (value) {
             var cell = document.createElement('td'); cell.textContent = value; row.appendChild(cell);
           });
-          history.appendChild(row);
+          historyBody.appendChild(row);
           var key = 'paymos-refund:' + currentOrder + ':' + operation.mode;
           if (operation.cash_state === 'unknown' || operation.cash_state === 'not_submitted') {
             pending[operation.mode] = operation.request_token;
@@ -186,7 +215,7 @@
             window.localStorage.removeItem(key);
           }
         });
-        document.getElementById('paymos-refund-summary').textContent =
+        summaryBox.textContent =
           (summary.full_refund_amount != null ? summary.full_refund_amount : '—') + ' / ' + (summary.overpayment_refund_amount != null ? summary.overpayment_refund_amount : '—')
           + ' ' + ((summary.refund_asset || {}).currency || '') + ' ' + (summary.sender_address || '');
         buttons.forEach(function (button) {
@@ -195,7 +224,7 @@
             || !(pending[mode] || (mode === 'full' ? data.can_full : data.can_overpayment));
         });
         status.textContent = errorBox.hidden ? '{{ text_paymos_refund_loaded|escape('js') }}' : '';
-      }).catch(function () { if (requestedOrder !== currentOrder) return; disable(); showError('{{ text_paymos_refund_load_failed|escape('js') }}'); });
+      }).catch(function () { if (requestedOrder !== currentOrder) return; disable(); resetOrderView(); showError('{{ text_paymos_refund_load_failed|escape('js') }}'); });
   }
   form.addEventListener('submit', function (event) {
     event.preventDefault(); if (busy) return; clearError(); currentOrder = order.value; load();
@@ -211,7 +240,7 @@
         var body = new URLSearchParams({mode: mode, request_token: pending[mode] || token(mode)});
         fetch('{{ refund_submit|escape('js') }}&order_id=' + encodeURIComponent(currentOrder), {
           method: 'POST', headers: {'Content-Type': 'application/x-www-form-urlencoded'}, body: body.toString()
-        }).then(function (response) { return response.json(); }).then(function (json) {
+        }).then(parseJsonResponse).then(function (json) {
           setBusy(false);
           if (json.error) showError(json.error);
           return load();
@@ -219,77 +248,83 @@
       } catch (error) { setBusy(false); showError('{{ text_paymos_refund_not_sent|escape('js') }}'); load(); }
     });
   });
+
+  document.getElementById('button-paymos-reconcile').addEventListener('click', function () {
+    fetch('{{ reconcile|escape('js') }}', {method: 'POST', headers: {'X-Requested-With': 'XMLHttpRequest'}})
+      .then(parseJsonResponse)
+      .then(function (json) {
+        if (json.error) {
+          alert(json.error);
+          return;
+        }
+        if (json.success) {
+          alert(json.success);
+        }
+        if (json.warning) {
+          alert(json.warning);
+        }
+      })
+      .catch(function (err) {
+        alert((err && err.message) ? err.message : 'Paymos reconcile failed.');
+      });
+  });
+
+  document.getElementById('button-paymos-connect').addEventListener('click', function () {
+    var button = this;
+    var connectStatus = document.getElementById('paymos-connect-status');
+    var manual = false;
+    button.disabled = true;
+    connectStatus.textContent = '{{ text_paymos_connect_starting|escape('js') }}';
+    // Opened synchronously: browsers only honour window.open for a few seconds after the
+    // click, so opening it once the start request resolves is blocked on slow connections.
+    // No feature string — any feature string asks for a popup, which blockers reject.
+    var tab = window.open('', '_blank');
+    if (tab) { try { tab.opener = null; } catch (error) {} }
+    var body = new URLSearchParams({paymos_return_url: window.location.href});
+    fetch('{{ connect_start|escape('js') }}', {method: 'POST', headers: {'X-Requested-With': 'XMLHttpRequest', 'Content-Type': 'application/x-www-form-urlencoded'}, body: body.toString()})
+      .then(parseJsonResponse)
+      .then(function (json) {
+        if (json.error) throw new Error(json.error);
+        if (tab && !tab.closed) {
+          tab.location = json.success.verification_url;
+          connectStatus.textContent = '{{ text_paymos_connect_waiting|escape('js') }}' + json.success.user_code;
+        } else {
+          manual = true;
+          connectStatus.textContent = '';
+          var link = document.createElement('a');
+          link.href = json.success.verification_url;
+          link.target = '_blank';
+          link.rel = 'noopener noreferrer';
+          link.textContent = '{{ text_paymos_connect_open|escape('js') }}';
+          connectStatus.appendChild(document.createTextNode('{{ text_paymos_connect_blocked|escape('js') }}'));
+          connectStatus.appendChild(link);
+          connectStatus.appendChild(document.createTextNode('{{ text_paymos_connect_code|escape('js') }}' + json.success.user_code));
+        }
+        var interval = Math.max(1, Number(json.success.interval || 5)) * 1000;
+        window.setTimeout(function poll() {
+          fetch('{{ connect_poll|escape('js') }}', {method: 'POST', headers: {'X-Requested-With': 'XMLHttpRequest'}})
+            .then(parseJsonResponse)
+            .then(function (result) {
+              if (result.error) throw new Error(result.error);
+              if (result.success.status === 'connected') { window.location.reload(); return; }
+              // RFC 8628 section 3.5: slow_down increases polling interval by 5s cumulatively.
+              if (result.success.status === 'slow_down') {
+                interval += 5000;
+              }
+              window.setTimeout(poll, interval);
+            }).catch(function (error) {
+              // Never clobber the manual approval link and code: they are the merchant's
+              // only remaining way to finish once the tab was blocked.
+              if (!manual) { connectStatus.textContent = error.message; }
+              button.disabled = false;
+            });
+        }, interval);
+      }).catch(function (error) {
+        if (tab && !tab.closed) { tab.close(); }
+        connectStatus.textContent = error.message;
+        button.disabled = false;
+      });
+  });
 }());
-document.getElementById('button-paymos-reconcile').addEventListener('click', function () {
-  fetch('{{ reconcile }}', {method: 'POST', headers: {'X-Requested-With': 'XMLHttpRequest'}})
-    .then(function (response) { return response.json(); })
-    .then(function (json) {
-      if (json.error) {
-        alert(json.error);
-        return;
-      }
-      if (json.success) {
-        alert(json.success);
-      }
-      if (json.warning) {
-        alert(json.warning);
-      }
-    })
-    .catch(function (err) {
-      alert((err && err.message) ? err.message : 'Paymos reconcile failed.');
-    });
-});
-document.getElementById('button-paymos-connect').addEventListener('click', function () {
-  var button = this;
-  var status = document.getElementById('paymos-connect-status');
-  var manual = false;
-  button.disabled = true;
-  status.textContent = '{{ text_paymos_connect_starting|escape('js') }}';
-  // Opened synchronously: browsers only honour window.open for a few seconds after the
-  // click, so opening it once the start request resolves is blocked on slow connections.
-  // No feature string — any feature string asks for a popup, which blockers reject.
-  var tab = window.open('', '_blank');
-  if (tab) { try { tab.opener = null; } catch (error) {} }
-  var body = new URLSearchParams({paymos_return_url: window.location.href});
-  fetch('{{ connect_start }}', {method: 'POST', headers: {'X-Requested-With': 'XMLHttpRequest', 'Content-Type': 'application/x-www-form-urlencoded'}, body: body.toString()})
-    .then(function (response) { return response.json(); })
-    .then(function (json) {
-      if (json.error) throw new Error(json.error);
-      if (tab && !tab.closed) {
-        tab.location = json.success.verification_url;
-        status.textContent = '{{ text_paymos_connect_waiting|escape('js') }}' + json.success.user_code;
-      } else {
-        manual = true;
-        status.textContent = '';
-        var link = document.createElement('a');
-        link.href = json.success.verification_url;
-        link.target = '_blank';
-        link.rel = 'noopener noreferrer';
-        link.textContent = '{{ text_paymos_connect_open|escape('js') }}';
-        status.appendChild(document.createTextNode('{{ text_paymos_connect_blocked|escape('js') }}'));
-        status.appendChild(link);
-        status.appendChild(document.createTextNode('{{ text_paymos_connect_code|escape('js') }}' + json.success.user_code));
-      }
-      var interval = Math.max(1, Number(json.success.interval || 5)) * 1000;
-      window.setTimeout(function poll() {
-        fetch('{{ connect_poll }}', {method: 'POST', headers: {'X-Requested-With': 'XMLHttpRequest'}})
-          .then(function (response) { return response.json(); })
-          .then(function (result) {
-            if (result.error) throw new Error(result.error);
-            if (result.success.status === 'connected') { window.location.reload(); return; }
-            window.setTimeout(poll, result.success.status === 'slow_down' ? interval + 5000 : interval);
-          }).catch(function (error) {
-            // Never clobber the manual approval link and code: they are the merchant's
-            // only remaining way to finish once the tab was blocked.
-            if (!manual) { status.textContent = error.message; }
-            button.disabled = false;
-          });
-      }, interval);
-    }).catch(function (error) {
-      if (tab && !tab.closed) { tab.close(); }
-      status.textContent = error.message;
-      button.disabled = false;
-    });
-});
 </script>
 {{ footer }}

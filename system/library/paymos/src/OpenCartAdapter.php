@@ -19,6 +19,31 @@ final class OpenCartAdapter implements OpenCartAdapterInterface
         $this->registry = $registry;
     }
 
+    public function __destruct()
+    {
+        $this->cleanupStorefronts();
+    }
+
+    public function cleanupStorefronts(): void
+    {
+        $parentSession = is_object($this->registry) && method_exists($this->registry, 'get')
+            ? $this->registry->get('session')
+            : null;
+        foreach ($this->storefronts as $key => $storefront) {
+            unset($this->storefronts[$key]);
+            $session = is_object($storefront->registry) && method_exists($storefront->registry, 'get')
+                ? $storefront->registry->get('session')
+                : null;
+            if (is_object($session) && $session !== $parentSession && $this->answersTo($session, 'destroy')) {
+                try {
+                    $session->destroy();
+                } catch (\Throwable $e) {
+                    // Best-effort cleanup of storefront session created via createStoreInstance().
+                }
+            }
+        }
+    }
+
     /**
      * Does this OpenCart object answer to that method?
      *
@@ -278,10 +303,10 @@ final class OpenCartAdapter implements OpenCartAdapterInterface
         return $cache[$productId];
     }
 
-    public function addOrderHistory($orderId, $orderStatusId, $comment, $notify = false)
+    public function addOrderHistory($orderId, $orderStatusId, $comment, $notify = false, $override = false)
     {
         if ($this->isAdmin()) {
-            $this->storefrontFor((int) $orderId)->addOrderHistory($orderId, $orderStatusId, $comment, $notify);
+            $this->storefrontFor((int) $orderId)->addOrderHistory($orderId, $orderStatusId, $comment, $notify, $override);
             return;
         }
 
@@ -292,16 +317,33 @@ final class OpenCartAdapter implements OpenCartAdapterInterface
         }
 
         if ($this->answersTo($model, 'addHistory')) {
-            $model->addHistory((int) $orderId, (int) $orderStatusId, (string) $comment, (bool) $notify);
+            $model->addHistory((int) $orderId, (int) $orderStatusId, (string) $comment, (bool) $notify, (bool) $override);
             return;
         }
 
         if ($this->answersTo($model, 'addOrderHistory')) {
-            $model->addOrderHistory((int) $orderId, (int) $orderStatusId, (string) $comment, (bool) $notify);
+            $model->addOrderHistory((int) $orderId, (int) $orderStatusId, (string) $comment, (bool) $notify, (bool) $override);
             return;
         }
 
         throw new \RuntimeException('OpenCart checkout order history method is unavailable.');
+    }
+
+    public function hasOrderHistoryNote($orderId, $comment)
+    {
+        $db = is_object($this->registry) && method_exists($this->registry, 'get')
+            ? $this->registry->get('db')
+            : null;
+        if (!is_object($db) || !method_exists($db, 'query') || !method_exists($db, 'escape')) {
+            return false;
+        }
+
+        $query = $db->query("SELECT `order_history_id` FROM `" . Migrations::table('order_history') . "`
+            WHERE `order_id` = '" . (int) $orderId . "'
+            AND `comment` = '" . $db->escape((string) $comment) . "'
+            LIMIT 1");
+
+        return isset($query->num_rows) && (int) $query->num_rows > 0;
     }
 
     public function prepareRefundHistory(int $orderId): void

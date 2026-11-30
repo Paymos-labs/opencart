@@ -400,7 +400,7 @@ function test_opencart_gateway_checkout_does_not_replace_an_invoice_the_buyer_ca
         ));
         $client = new Client(new ClientConfig('pk_test_123', 'sk_test_123', 'https://api.paymos.test'), $transport);
         $adapter = new FakeOpenCartAdapter();
-        $adapter->orders[42] = opencart_order(array('total' => '120.00'));
+        $adapter->orders[42] = opencart_order(array('total' => '120.00', 'order_status_id' => 1));
 
         $e = opencart_start_expecting_block(new GatewayCheckout($store, $adapter, static function () use ($client) {
             return $client;
@@ -412,7 +412,8 @@ function test_opencart_gateway_checkout_does_not_replace_an_invoice_the_buyer_ca
         assertSameValue('inv_existing', $row['paymos_invoice_id'], $status . ': the old invoice stays the order\'s invoice.');
         assertSameValue('awaiting_client', $row['status'], $status . ': an open or paid status read here is not recorded (the webhook records it).');
         assertSameValue(1, count($adapter->histories), $status . ': the order is routed to manual review.');
-        assertSameValue(2, $adapter->histories[0]['order_status_id'], $status . ': manual review uses the confirming (hold) status, as the callback does.');
+        assertSameValue(1, $adapter->histories[0]['order_status_id'], $status . ': manual review keeps current order status (1), never moving to Processing/confirming (2).');
+        assertTrueValue($adapter->histories[0]['override'], $status . ': manual review note passes override=true.');
         assertContainsValue('manual review', $adapter->histories[0]['comment'], $status . ': the note says manual review.');
         assertContainsValue('inv_existing', $adapter->histories[0]['comment'], $status . ': the note names the old invoice.');
     }
@@ -587,6 +588,7 @@ final class OpenCartFailingBindStore implements PaymosOpenCart\InvoiceStoreInter
     public function findByOpenCartOrderId($orderId) { return $this->inner->findByOpenCartOrderId($orderId); }
     public function findByExternalOrderId($externalOrderId) { return $this->inner->findByExternalOrderId($externalOrderId); }
     public function updateStatus($paymosInvoiceId, $status) { $this->inner->updateStatus($paymosInvoiceId, $status); }
+    public function deletePendingIntent($externalOrderId) { $this->inner->deletePendingIntent($externalOrderId); }
     public function findUnpaidRecent($limit, $sinceTimestamp) { return $this->inner->findUnpaidRecent($limit, $sinceTimestamp); }
 
     public function save(array $row)

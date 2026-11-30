@@ -183,29 +183,36 @@ function test_opencart_callback_holds_for_manual_review_on_amount_mismatch()
         'renew_count' => 0,
     ));
     $adapter = new FakeOpenCartAdapter();
-    // Order total changed to 120.00 after the invoice was created for 100.00.
-    $adapter->orders[42] = opencart_order(array('total' => '120.00'));
+    // Order total changed to 120.00 after the invoice was created for 100.00; order is Pending (1).
+    $adapter->orders[42] = opencart_order(array('total' => '120.00', 'order_status_id' => 1));
 
+    $apiPayload = json_encode(array(
+        'invoice_id' => 'inv_123',
+        'project_id' => 'prj_123',
+        'status' => 'paid',
+        'is_test' => true,
+        'order' => array('external_id' => 'oc_42_0', 'amount' => '100.00', 'currency' => 'USD'),
+    ));
     $transport = new MockTransport(array(
-        new HttpResponse(200, json_encode(array(
-            'invoice_id' => 'inv_123',
-            'project_id' => 'prj_123',
-            'status' => 'paid',
-            'is_test' => true,
-            'order' => array('external_id' => 'oc_42_0', 'amount' => '100.00', 'currency' => 'USD'),
-        )), array()),
+        new HttpResponse(200, $apiPayload, array()),
+        new HttpResponse(200, $apiPayload, array()),
     ));
     $client = new Client(new ClientConfig('pk_test_123', 'sk_test_123', 'https://api.paymos.test'), $transport);
     $body = json_encode(opencart_invoice_event('evt_paid_mismatch', 'invoice.paid', 'paid'));
     $signature = opencart_signed_header('whsec_sandbox', $body, 1709000000);
 
-    $result = (new CallbackProcessor($adapter, $store, new InMemoryEventStore(), static function () use ($client) {
+    $processor = new CallbackProcessor($adapter, $store, new InMemoryEventStore(), static function () use ($client) {
         return $client;
-    }))->handle($body, $signature, opencart_settings(), 1709000000);
+    });
+    $result = $processor->handle($body, $signature, opencart_settings(), 1709000000);
+    $retry = $processor->handle($body, $signature, opencart_settings(), 1709000000);
 
     assertSameValue(400, $result->statusCode(), 'An unapplied payment must stay retryable after local total correction.');
+    assertSameValue(400, $retry->statusCode(), 'A retry while still mismatched remains retryable.');
     assertSameValue('created', $store->findByExternalOrderId('oc_42_0')['status'], 'An observed payment is not a successfully applied final snapshot.');
-    assertSameValue(2, $adapter->histories[0]['order_status_id'], 'amount mismatch must move the order to the confirming/review status id (2), not paid.');
+    assertSameValue(1, count($adapter->histories), 'Repeated mismatch retries must deduplicate identical review notes.');
+    assertSameValue(1, $adapter->histories[0]['order_status_id'], 'amount mismatch must keep the current order status (1), never move to Processing/confirming (2) or paid (5).');
+    assertTrueValue($adapter->histories[0]['override'], 'manual review note must pass override=true.');
 }
 
 function test_opencart_callback_rejects_environment_mismatch()

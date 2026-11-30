@@ -173,7 +173,7 @@ function test_opencart_network_connection_loss_fences_checkout_callback_and_reco
             $body = json_encode(opencart_invoice_event('evt_connection_lost', 'invoice.paid', 'paid'));
             $result = (new \PaymosOpenCart\CallbackProcessor($adapter, $store, new \PaymosOpenCart\InMemoryEventStore(), $factory))
                 ->handle($body, opencart_signed_header('whsec_sandbox', $body, 1709000000), opencart_settings(), 1709000000);
-            assertSameValue(400, $result->statusCode(), 'Lost ownership must leave the signed delivery retryable.');
+            assertSameValue(500, $result->statusCode(), 'Lost lock ownership is a transient server error (500) so the signed delivery stays retryable.');
         } else {
             assertSameValue(0, (new \PaymosOpenCart\Reconciler($store, $adapter, $factory))->run(opencart_settings()), 'A disconnected reconciler cannot apply payment.');
         }

@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace PaymosOpenCart;
 
 use Paymos\Client;
+use Paymos\Exception\ApiException;
 use Paymos\Exception\DuplicateEventException;
 use Paymos\Exception\EventInProgressException;
 use Paymos\Exception\SignatureMismatchException;
@@ -30,15 +31,22 @@ final class CallbackProcessor
     /** @var callable|null */
     private $clientFactory;
 
+    /** @var RefundAdapter|callable|null */
     private $refundAdapter;
 
+    /**
+     * @param RefundAdapter|callable|null $refundAdapter
+     */
     public function __construct(
         OpenCartAdapterInterface $opencart,
         InvoiceStoreInterface $invoiceStore,
         EventStoreInterface $eventStore,
         ?callable $clientFactory = null,
-        ?RefundAdapter $refundAdapter = null
+        $refundAdapter = null
     ) {
+        if ($refundAdapter !== null && !($refundAdapter instanceof RefundAdapter) && !is_callable($refundAdapter)) {
+            throw new \InvalidArgumentException('Refund adapter must be a RefundAdapter, callable factory, or null.');
+        }
         $this->opencart = $opencart;
         $this->invoiceStore = $invoiceStore;
         $this->eventStore = $eventStore;
@@ -62,10 +70,11 @@ final class CallbackProcessor
 
             if (!$event->isInvoiceEvent()) {
                 if (strpos($event->type(), 'withdrawal.') === 0 && $event->invoiceId() !== '') {
-                    if ($this->refundAdapter === null) {
+                    $refundAdapter = $this->resolveRefundAdapter();
+                    if ($refundAdapter === null) {
                         throw new \RuntimeException('refund_adapter_unavailable');
                     }
-                    $this->refundAdapter->callback($event, $environment);
+                    $refundAdapter->callback($event, $environment);
                 }
                 $this->commitEvent();
                 return new CallbackResult(200, 'OK');
@@ -99,18 +108,76 @@ final class CallbackProcessor
             ));
             return new CallbackResult(500, 'Storage error');
         } catch (\InvalidArgumentException $e) {
-            $this->releaseEvent();
+            if ($reserved) { $this->releaseEvent(); }
             $this->opencart->log('Paymos OpenCart configuration error.', array('error' => $e->getMessage()));
             return new CallbackResult(500, 'Configuration error');
-        } catch (\RuntimeException $e) {
-            $this->releaseEvent();
+        } catch (ApiException $e) {
+            if ($reserved) { $this->releaseEvent(); }
+            $this->opencart->log('Paymos API error during webhook processing.', array(
+                'status' => $e->statusCode(),
+                'error' => $e->getMessage(),
+            ));
+            if ($e->statusCode() === 429 || $e->statusCode() >= 500) {
+                return new CallbackResult(503, 'Upstream unavailable');
+            }
+            return new CallbackResult(500, 'Upstream error');
+        } catch (WebhookPayloadException $e) {
+            if ($reserved) { $this->releaseEvent(); }
             $this->opencart->log('Paymos webhook processing failed.', array('error' => $e->getMessage()));
             return new CallbackResult(400, 'Processing failed');
+        } catch (\RuntimeException $e) {
+            if ($reserved) { $this->releaseEvent(); }
+            $this->opencart->log('Paymos webhook processing failed.', array('error' => $e->getMessage()));
+            return $this->classifyRuntimeException($e);
         } catch (\Throwable $e) {
-            $this->releaseEvent();
+            if ($reserved) { $this->releaseEvent(); }
             $this->opencart->log('Paymos webhook processing failed.', array('error' => $e->getMessage()));
             return new CallbackResult(500, 'Processing failed');
         }
+    }
+
+    private function resolveRefundAdapter(): ?RefundAdapter
+    {
+        if ($this->refundAdapter instanceof RefundAdapter) {
+            return $this->refundAdapter;
+        }
+        if (is_callable($this->refundAdapter)) {
+            $resolved = call_user_func($this->refundAdapter);
+            if (!($resolved instanceof RefundAdapter)) {
+                throw new \RuntimeException('refund_adapter_unavailable');
+            }
+            $this->refundAdapter = $resolved;
+            return $resolved;
+        }
+        return null;
+    }
+
+    private function classifyRuntimeException(\RuntimeException $e): CallbackResult
+    {
+        if ($e instanceof \PDOException) {
+            return new CallbackResult(500, 'Storage error');
+        }
+
+        $message = $e->getMessage();
+        if ($message === 'refund_payment_busy') {
+            return new CallbackResult(409, 'In progress');
+        }
+
+        if (strpos($message, 'Paymos HTTP error:') === 0) {
+            return new CallbackResult(503, 'Upstream unavailable');
+        }
+
+        if (strpos($message, 'Webhook ') === 0
+            || in_array($message, array(
+                'refund_unbound_requires_review',
+                'refund_callback_scope_conflict',
+                'refund_mapping_conflict',
+                'refund_invoice_snapshot_conflict',
+            ), true)) {
+            return new CallbackResult(400, 'Processing failed');
+        }
+
+        return new CallbackResult(500, 'Processing failed');
     }
 
     /**
@@ -141,12 +208,12 @@ final class CallbackProcessor
     {
         $externalOrderId = $event->externalOrderId();
         if ($externalOrderId === '') {
-            throw new \RuntimeException('Paymos webhook payload is missing external order id.');
+            throw new WebhookPayloadException('Paymos webhook payload is missing external order id.');
         }
 
         $row = $this->invoiceStore->findByExternalOrderId($externalOrderId);
         if (!is_array($row)) {
-            throw new \RuntimeException('Paymos OpenCart invoice snapshot was not found.');
+            throw new WebhookPayloadException('Paymos OpenCart invoice snapshot was not found.');
         }
 
         return $this->applyEventToOpenCart($event, $environment, $row, $settings, $reverseVerify);
@@ -161,7 +228,7 @@ final class CallbackProcessor
         return $this->invoiceStore->synchronized($row['opencart_order_id'], function () use ($event, $environment, $row, $settings, $reverseVerify) {
             $fresh = $this->invoiceStore->findByExternalOrderId($event->externalOrderId());
             if (!is_array($fresh) || (int) $fresh['opencart_order_id'] !== (int) $row['opencart_order_id']) {
-                throw new \RuntimeException('Paymos invoice snapshot changed while acquiring its lock.');
+                throw new WebhookPayloadException('Paymos invoice snapshot changed while acquiring its lock.');
             }
             return $this->applyLockedEventToOpenCart($event, $environment, $fresh, $settings, $reverseVerify);
         });
@@ -177,17 +244,25 @@ final class CallbackProcessor
             && StatusMapper::isFinalStatus(isset($row['status']) ? (string) $row['status'] : '')) {
             return false;
         }
+        if ($action === StatusMapper::ACTION_NOTE_PAID_LATE && !empty($row['paid_late_noted'])) {
+            $this->opencart->log('Paymos paid-late note already recorded.', array(
+                'invoice' => $event->invoiceId(),
+            ));
+            return false;
+        }
 
         if ($reverseVerify && $this->requiresReverseVerify($event)) {
             $result = (new InvoiceReverseVerifier($this->client($environment, $settings)))->verify($event, array(
+                'invoice_id' => (string) $row['paymos_invoice_id'],
                 'project_id' => (string) $row['project_id'],
                 'external_order_id' => (string) $row['external_order_id'],
                 'amount' => (string) $row['amount'],
                 'currency' => (string) $row['currency'],
+                'environment' => (string) $environment,
             ));
 
             if (!$result->isVerified()) {
-                throw new \RuntimeException('Paymos reverse verification failed: ' . $result->reason());
+                throw new WebhookPayloadException('Paymos reverse verification failed: ' . $result->reason());
             }
         }
 
@@ -199,7 +274,7 @@ final class CallbackProcessor
 
         $order = $this->opencart->getOrder((int) $row['opencart_order_id']);
         if (count($order) === 0) {
-            throw new \RuntimeException('OpenCart order for Paymos invoice snapshot was not found.');
+            throw new WebhookPayloadException('OpenCart order for Paymos invoice snapshot was not found.');
         }
 
         // Roll-back guard: an out-of-order/redelivered webhook (a stale confirming,
@@ -215,7 +290,8 @@ final class CallbackProcessor
                 (int) $row['opencart_order_id'],
                 (int) $this->scalar($order, 'order_status_id', $config->statusId('paid')),
                 'Paymos ignored a stale invoice status after payment completed. Invoice: ' . $event->invoiceId(),
-                false
+                false,
+                true
             );
             return false;
         }
@@ -231,21 +307,15 @@ final class CallbackProcessor
         // its decision — one order-history entry with the CURRENT status (a note, not a transition)
         // and a per-invoice marker in the row store, before the stale-after-final guard above (a
         // late event arrives after a terminal status by definition). addOrderHistory with the same
-        // status id and notify=false is OpenCart's native note.
+        // status id and notify=false, override=true is OpenCart's native internal note.
         if ($action === StatusMapper::ACTION_NOTE_PAID_LATE) {
-            if (!empty($row['paid_late_noted'])) {
-                $this->opencart->log('Paymos paid-late note already recorded.', array(
-                    'invoice' => $event->invoiceId(),
-                ));
-                return false;
-            }
-
             $this->opencart->addOrderHistory(
                 (int) $row['opencart_order_id'],
                 (int) $this->scalar($order, 'order_status_id', $config->statusId('paid')),
                 'Paymos: the customer finished paying for this order after the invoice closed. Check stock, then fulfil the order manually or refund the payment. Invoice: '
                     . $event->invoiceId(),
-                false
+                false,
+                true
             );
             $row['paid_late_noted'] = $event->id() !== '' ? $event->id() : '1';
             $this->invoiceStore->save($row);
@@ -275,22 +345,32 @@ final class CallbackProcessor
                 $event->orderAmount(),
                 $event->orderCurrency()
             )) {
-                // Observation is not application. Keep the nonfinal snapshot and
-                // event retryable so correcting the native total can recover payment.
-                $this->opencart->addOrderHistory(
-                    (int) $row['opencart_order_id'],
-                    $config->statusId('confirming'),
-                    'Paymos payment needs manual review. ' . AmountGuard::mismatchSummary(
+                // Observation is not application. Keep the order's CURRENT status
+                // (never move to Processing/confirming, which deducts stock), keep
+                // the nonfinal snapshot retryable, and deduplicate review notes.
+                $currentStatusId = (int) $this->scalar($order, 'order_status_id', $config->statusId('pending'));
+                if ($currentStatusId <= 0) {
+                    $currentStatusId = $config->statusId('pending');
+                }
+                $note = 'Paymos payment needs manual review. Invoice: ' . $event->invoiceId() . '. '
+                    . AmountGuard::mismatchSummary(
                         $row['amount'],
                         $row['currency'],
                         $currentAmount,
                         $currentCurrency,
                         $event->orderAmount(),
                         $event->orderCurrency()
-                    ),
-                    false
-                );
-                throw new \RuntimeException('Paymos payment needs manual review before it can be applied.');
+                    );
+                if (!$this->opencart->hasOrderHistoryNote((int) $row['opencart_order_id'], $note)) {
+                    $this->opencart->addOrderHistory(
+                        (int) $row['opencart_order_id'],
+                        $currentStatusId,
+                        $note,
+                        false,
+                        true
+                    );
+                }
+                throw new WebhookPayloadException('Paymos payment needs manual review before it can be applied.');
             }
 
             // A previous native write may have succeeded before the snapshot write
@@ -342,16 +422,16 @@ final class CallbackProcessor
     private function assertRowMatchesEvent(array $row, WebhookEvent $event, $environment)
     {
         if ((string) $row['environment'] !== (string) $environment) {
-            throw new \RuntimeException('Paymos event environment does not match OpenCart invoice snapshot.');
+            throw new WebhookPayloadException('Paymos event environment does not match OpenCart invoice snapshot.');
         }
         if ((string) $row['project_id'] !== '' && $event->projectId() !== '' && (string) $row['project_id'] !== $event->projectId()) {
-            throw new \RuntimeException('Paymos event project does not match OpenCart invoice snapshot.');
+            throw new WebhookPayloadException('Paymos event project does not match OpenCart invoice snapshot.');
         }
         if ((string) $row['external_order_id'] !== '' && $event->externalOrderId() !== '' && (string) $row['external_order_id'] !== $event->externalOrderId()) {
-            throw new \RuntimeException('Paymos event external order does not match OpenCart invoice snapshot.');
+            throw new WebhookPayloadException('Paymos event external order does not match OpenCart invoice snapshot.');
         }
         if ((string) $row['paymos_invoice_id'] !== '' && $event->invoiceId() !== '' && (string) $row['paymos_invoice_id'] !== $event->invoiceId()) {
-            throw new \RuntimeException('Paymos event invoice id does not match OpenCart invoice snapshot.');
+            throw new WebhookPayloadException('Paymos event invoice id does not match OpenCart invoice snapshot.');
         }
     }
 
@@ -363,10 +443,10 @@ final class CallbackProcessor
         }
 
         if ($environment === 'sandbox' && $isTest !== true) {
-            throw new \RuntimeException('Sandbox webhook payload is not marked as test.');
+            throw new WebhookPayloadException('Sandbox webhook payload is not marked as test.');
         }
         if ($environment === 'live' && $isTest !== false) {
-            throw new \RuntimeException('Live webhook payload is marked as test.');
+            throw new WebhookPayloadException('Live webhook payload is marked as test.');
         }
     }
 
@@ -377,6 +457,7 @@ final class CallbackProcessor
             StatusMapper::ACTION_PAYMENT_COMPLETE,
             StatusMapper::ACTION_FAIL_ORDER,
             StatusMapper::ACTION_CANCEL_ORDER,
+            StatusMapper::ACTION_NOTE_PAID_LATE,
         ), true);
     }
 

@@ -42,8 +42,8 @@ final class OrderAmount
         }
 
         $total = isset($order['total']) && is_numeric($order['total']) ? (float) $order['total'] : null;
-        if ($total === null) {
-            throw new \RuntimeException('OpenCart order total is missing.');
+        if ($total === null || !is_finite($total) || $total <= 0.0) {
+            throw new \RuntimeException('OpenCart order total must be greater than zero.');
         }
 
         // 0 makes OpenCart fall back to the currency's current rate, the same
@@ -51,7 +51,7 @@ final class OrderAmount
         $rate = isset($order['currency_value']) && is_numeric($order['currency_value']) ? (float) $order['currency_value'] : 0.0;
 
         $amount = $currency->format($total, $code, $rate, false);
-        if (!is_numeric($amount)) {
+        if (!is_numeric($amount) || !is_finite((float) $amount) || (float) $amount <= 0.0) {
             throw new \RuntimeException('OpenCart could not convert the order total into ' . $code . '.');
         }
 

@@ -182,6 +182,12 @@ function paymos_opencart_reset_test_state()
     if (class_exists('PaymosOpenCart\\Config') && method_exists('PaymosOpenCart\\Config', 'resetForTests')) {
         PaymosOpenCart\Config::resetForTests();
     }
+    if (class_exists('PaymosOpenCart\\EncryptionKey') && method_exists('PaymosOpenCart\\EncryptionKey', 'resetForTests')) {
+        PaymosOpenCart\EncryptionKey::resetForTests();
+    }
+    if (class_exists('PaymosOpenCart\\Migrations') && method_exists('PaymosOpenCart\\Migrations', 'resetMemoized')) {
+        PaymosOpenCart\Migrations::resetMemoized();
+    }
 }
 
 function paymos_opencart_write_generated_config($php)
@@ -213,7 +219,7 @@ final class FakeOpenCartAdapter implements PaymosOpenCart\OpenCartAdapterInterfa
         return isset($this->orders[$orderId]) ? $this->orders[$orderId] : array();
     }
 
-    public function addOrderHistory($orderId, $orderStatusId, $comment, $notify = false)
+    public function addOrderHistory($orderId, $orderStatusId, $comment, $notify = false, $override = false)
     {
         if ($this->beforeHistory !== null) { call_user_func($this->beforeHistory, $orderId, $orderStatusId); }
         $this->histories[] = array(
@@ -221,8 +227,19 @@ final class FakeOpenCartAdapter implements PaymosOpenCart\OpenCartAdapterInterfa
             'order_status_id' => (int) $orderStatusId,
             'comment' => (string) $comment,
             'notify' => (bool) $notify,
+            'override' => (bool) $override,
         );
         if (isset($this->orders[(int) $orderId])) { $this->orders[(int) $orderId]['order_status_id'] = (int) $orderStatusId; }
+    }
+
+    public function hasOrderHistoryNote($orderId, $comment)
+    {
+        foreach ($this->histories as $entry) {
+            if ((int) $entry['order_id'] === (int) $orderId && (string) $entry['comment'] === (string) $comment) {
+                return true;
+            }
+        }
+        return false;
     }
 
     public function log($message, array $context = array())

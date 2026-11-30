@@ -22,7 +22,7 @@ final class InvoiceStore implements InvoiceStoreInterface
             throw new \Paymos\Exception\EventInProgressException('Paymos order is busy.');
         }
         $database = $this->db->query('SELECT DATABASE() AS database_name');
-        $name = hash('sha256', ($database->row['database_name'] ?? '') . ':' . Migrations::table(Migrations::INVOICES_TABLE) . ':' . $key);
+        $name = 'pmoc:' . substr(hash('sha256', ($database->row['database_name'] ?? '') . ':' . Migrations::table(Migrations::INVOICES_TABLE) . ':' . $key), 0, 59);
         $query = $this->db->query("SELECT GET_LOCK('" . $this->db->escape($name) . "', 0) AS acquired, CONNECTION_ID() AS owner_id");
         if ((string) ($query->row['acquired'] ?? '') === '0') {
             throw new \Paymos\Exception\EventInProgressException('Paymos order is busy.');
@@ -37,9 +37,15 @@ final class InvoiceStore implements InvoiceStoreInterface
             return $action();
         } finally {
             unset($this->orderLocks[$key]);
-            $escapedName = $this->db->escape($name);
-            $escapedOwner = $this->db->escape($owner);
-            $this->db->query("SELECT IF(CONNECTION_ID() = '" . $escapedOwner . "' AND IS_USED_LOCK('" . $escapedName . "') = '" . $escapedOwner . "', RELEASE_LOCK('" . $escapedName . "'), NULL)");
+            try {
+                $this->db->query(
+                    "SELECT IF(CONNECTION_ID() = '" . $this->db->escape($owner)
+                    . "' AND IS_USED_LOCK('" . $this->db->escape($name) . "') = '" . $this->db->escape($owner)
+                    . "', RELEASE_LOCK('" . $this->db->escape($name) . "'), NULL)"
+                );
+            } catch (\Throwable $releaseError) {
+                // Connection already lost or unable to release; never mask the caller's exception.
+            }
         }
     }
 
@@ -137,11 +143,18 @@ final class InvoiceStore implements InvoiceStoreInterface
             WHERE `paymos_invoice_id` = '" . $this->db->escape((string) $paymosInvoiceId) . "'");
     }
 
+    public function deletePendingIntent($externalOrderId)
+    {
+        $this->db->query("DELETE FROM `" . Migrations::table(Migrations::INVOICES_TABLE) . "`
+            WHERE `external_order_id` = '" . $this->db->escape((string) $externalOrderId) . "'
+            AND `status` = '" . $this->db->escape(GatewayCheckout::STATUS_CREATING) . "'");
+    }
+
     public function findUnpaidRecent($limit, $sinceTimestamp)
     {
-        $terminal = array("'paid'", "'paid_over'", "'underpaid'", "'expired'", "'cancelled'");
+        $excluded = array("'paid'", "'paid_over'", "'underpaid'", "'expired'", "'cancelled'", "'" . GatewayCheckout::STATUS_CREATING . "'");
         $query = $this->db->query("SELECT * FROM `" . Migrations::table(Migrations::INVOICES_TABLE) . "`
-            WHERE `status` NOT IN (" . implode(',', $terminal) . ")
+            WHERE `status` NOT IN (" . implode(',', $excluded) . ")
             AND `created_at` >= '" . $this->db->escape(date('Y-m-d H:i:s', (int) $sinceTimestamp)) . "'
             ORDER BY `id` DESC
             LIMIT " . (int) $limit);

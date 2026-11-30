@@ -9,11 +9,41 @@ final class Migrations
     public const INVOICES_TABLE = 'paymos_invoice';
     public const EVENTS_TABLE = 'paymos_event';
 
+    /** @var array<int, string> */
+    public const REFUND_TABLES = array(
+        'paymos_refund_discovery',
+        'paymos_refund_external',
+        'paymos_refund_projection',
+        'paymos_refund_intent',
+        'paymos_refund_installation',
+    );
+
+    /** @var \WeakMap<object, bool>|null */
+    private static ?\WeakMap $ensured = null;
+
+    public static function resetMemoized(): void
+    {
+        self::$ensured = null;
+    }
+
     public static function ensure($db)
     {
+        if (is_object($db)) {
+            if (self::$ensured === null) {
+                self::$ensured = new \WeakMap();
+            }
+            if (isset(self::$ensured[$db])) {
+                return;
+            }
+        }
+
         self::install($db);
         self::addEventOwnerToken($db);
         self::addPaidLateNoted($db);
+
+        if (is_object($db) && self::$ensured !== null) {
+            self::$ensured[$db] = true;
+        }
     }
 
     /**
@@ -98,6 +128,12 @@ final class Migrations
     {
         $db->query("DROP TABLE IF EXISTS `" . self::table(self::EVENTS_TABLE) . "`");
         $db->query("DROP TABLE IF EXISTS `" . self::table(self::INVOICES_TABLE) . "`");
+        foreach (self::REFUND_TABLES as $table) {
+            $db->query("DROP TABLE IF EXISTS `" . self::table($table) . "`");
+        }
+        if (is_object($db) && self::$ensured !== null) {
+            unset(self::$ensured[$db]);
+        }
     }
 
     public static function table($name)

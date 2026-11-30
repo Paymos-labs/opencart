@@ -12,6 +12,15 @@ class Paymos extends \Opencart\System\Engine\Model
             return [];
         }
 
+        if (trim((string) $this->config->get('payment_paymos_credentials')) === '') {
+            return [];
+        }
+
+        if (is_object($this->cart) && (method_exists($this->cart, 'getTotal') || isset($this->cart->getTotal))
+            && (float) $this->cart->getTotal() <= 0.0) {
+            return [];
+        }
+
         $this->load->language('extension/paymos/payment/paymos');
 
         return [

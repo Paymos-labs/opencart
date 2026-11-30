@@ -1,26 +1,54 @@
 <div class="d-grid">
-  <button type="button" id="button-paymos" class="btn btn-primary">{{ button_confirm }}</button>
+  <div id="paymos-checkout-error" class="alert alert-danger" role="alert" hidden></div>
+  <button type="button" id="button-paymos" class="btn btn-primary">{{ button_confirm|escape }}</button>
 </div>
 <script>
-document.getElementById('button-paymos').addEventListener('click', function () {
-  var button = this;
-  button.disabled = true;
+(function () {
+  var button = document.getElementById('button-paymos');
+  var errorBox = document.getElementById('paymos-checkout-error');
+  var fallbackError = '{{ error_checkout|escape('js') }}';
+  function showError(message) {
+    var text = message || fallbackError;
+    if (errorBox) {
+      errorBox.textContent = text;
+      errorBox.hidden = false;
+    } else {
+      alert(text);
+    }
+    button.disabled = false;
+  }
+  button.addEventListener('click', function () {
+    button.disabled = true;
+    if (errorBox) {
+      errorBox.textContent = '';
+      errorBox.hidden = true;
+    }
 
-  fetch('{{ action }}', {method: 'POST', headers: {'X-Requested-With': 'XMLHttpRequest'}})
-    .then(function (response) { return response.json(); })
-    .then(function (json) {
-      if (json.error) {
-        alert(json.error);
-        button.disabled = false;
-        return;
-      }
+    fetch('{{ action|escape('js') }}', {method: 'POST', headers: {'X-Requested-With': 'XMLHttpRequest'}})
+      .then(function (response) {
+        return response.json().catch(function () { return null; }).then(function (json) {
+          if (!response.ok) {
+            throw new Error((json && json.error) ? json.error : fallbackError);
+          }
+          return json;
+        });
+      })
+      .then(function (json) {
+        if (json && json.error) {
+          showError(json.error);
+          return;
+        }
 
-      if (json.redirect) {
-        window.location.href = json.redirect;
-      }
-    })
-    .catch(function () {
-      button.disabled = false;
-    });
-});
+        if (json && json.redirect) {
+          window.location.href = json.redirect;
+          return;
+        }
+
+        showError(fallbackError);
+      })
+      .catch(function (err) {
+        showError((err && err.message) ? err.message : fallbackError);
+      });
+  });
+}());
 </script>

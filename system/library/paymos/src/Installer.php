@@ -26,6 +26,8 @@ final class Installer
     public const MINIMUM_OPENCART_VERSION = '4.0.2.0';
     public const REFUND_CRON_CODE = 'paymos_refunds';
     public const REFUND_CRON_ACTION = 'extension/paymos/payment/paymos.refundCron';
+    public const MAINTENANCE_STARTUP_CODE = 'paymos_maintenance_bypass';
+    public const MAINTENANCE_STARTUP_ACTION = 'catalog/extension/paymos/payment/paymos.maintenanceStartup';
 
     /**
      * @param string $version OpenCart's VERSION constant; empty when unknown.
@@ -109,31 +111,93 @@ final class Installer
         $action = 'extension/paymos/payment/paymos.';
         $events = array();
         foreach (array('addReturn', 'editReturn', 'addHistory') as $method) {
+            // OpenCart 4.0.2.x uses `/` before the model method; OpenCart 4.1.0.0+ uses `.`.
             $events['paymos_return_' . $method] = array('admin/model/sale/returns/' . $method . '/before', $action . 'nativeReturnBefore');
+            $events['paymos_return_' . $method . '_41'] = array('admin/model/sale/returns.' . $method . '/before', $action . 'nativeReturnBefore');
         }
         $events['paymos_return_catalog'] = array('catalog/model/account/returns/addReturn/before', $action . 'nativeReturnBefore');
+        $events['paymos_return_catalog_41'] = array('catalog/model/account/returns.addReturn/before', $action . 'nativeReturnBefore');
         $events['paymos_refund_history'] = array('catalog/model/checkout/order/addHistory/before', $action . 'nativeOrderHistoryBefore');
+        $events['paymos_refund_history_41'] = array('catalog/model/checkout/order.addHistory/before', $action . 'nativeOrderHistoryBefore');
         return $events;
+    }
+
+    public static function maintenanceBypassEvents(): array
+    {
+        $action = 'extension/paymos/payment/paymos.maintenanceBefore';
+        return array(
+            'paymos_maintenance_bypass' => array('catalog/controller/startup/maintenance/before', $action),
+            'paymos_maintenance_bypass_41' => array('catalog/controller/startup/maintenance.index/before', $action),
+        );
     }
 
     public static function registerRefundGuards($events): void
     {
-        foreach (self::refundGuardEvents() as $code => $event) {
-            $existing = $events->getEventByCode($code);
-            if ($existing && $existing['trigger'] === $event[0] && $existing['action'] === $event[1]
-                && (int) $existing['status'] === 1 && (int) $existing['sort_order'] === -1000) {
-                continue;
-            }
-            $events->deleteEventByCode($code);
-            $events->addEvent(array('code' => $code, 'description' => '', 'trigger' => $event[0],
-                'action' => $event[1], 'status' => true, 'sort_order' => -1000));
-        }
+        self::registerEventMap($events, self::refundGuardEvents(), -1000);
     }
 
     public static function unregisterRefundGuards($events): void
     {
         foreach (self::refundGuardEvents() as $code => $event) {
             $events->deleteEventByCode($code);
+        }
+    }
+
+    public static function registerMaintenanceBypass($events, $startup = null): void
+    {
+        if (is_object($events)) {
+            self::registerEventMap($events, self::maintenanceBypassEvents(), -1000);
+        }
+        if (is_object($startup) && (method_exists($startup, 'getStartupByCode') || isset($startup->getStartupByCode))) {
+            $existing = $startup->getStartupByCode(self::MAINTENANCE_STARTUP_CODE);
+            if ($existing
+                && ($existing['action'] ?? '') === self::MAINTENANCE_STARTUP_ACTION
+                && (int) ($existing['status'] ?? 0) === 1
+                && (int) ($existing['sort_order'] ?? 0) === 0) {
+                return;
+            }
+            if (method_exists($startup, 'deleteStartupByCode') || isset($startup->deleteStartupByCode)) {
+                $startup->deleteStartupByCode(self::MAINTENANCE_STARTUP_CODE);
+            }
+            if (method_exists($startup, 'addStartup') || isset($startup->addStartup)) {
+                $startup->addStartup(array(
+                    'code' => self::MAINTENANCE_STARTUP_CODE,
+                    'description' => 'Allow Paymos payment webhooks during Maintenance Mode.',
+                    'action' => self::MAINTENANCE_STARTUP_ACTION,
+                    'status' => true,
+                    'sort_order' => 0,
+                ));
+            }
+        }
+    }
+
+    public static function unregisterMaintenanceBypass($events, $startup = null): void
+    {
+        if (is_object($events)) {
+            foreach (self::maintenanceBypassEvents() as $code => $event) {
+                $events->deleteEventByCode($code);
+            }
+        }
+        if (is_object($startup) && (method_exists($startup, 'deleteStartupByCode') || isset($startup->deleteStartupByCode))) {
+            $startup->deleteStartupByCode(self::MAINTENANCE_STARTUP_CODE);
+        }
+    }
+
+    /**
+     * @param object $events
+     * @param array<string, array{0: string, 1: string}> $eventMap
+     */
+    private static function registerEventMap($events, array $eventMap, int $sortOrder): void
+    {
+        foreach ($eventMap as $code => $event) {
+            $existing = $events->getEventByCode($code);
+            if ($existing && $existing['trigger'] === $event[0] && $existing['action'] === $event[1]
+                && (int) $existing['status'] === 1 && (int) $existing['sort_order'] === $sortOrder) {
+                continue;
+            }
+            $events->deleteEventByCode($code);
+            $events->addEvent(array('code' => $code, 'description' => '', 'trigger' => $event[0],
+                'action' => $event[1], 'status' => true, 'sort_order' => $sortOrder));
         }
     }
 

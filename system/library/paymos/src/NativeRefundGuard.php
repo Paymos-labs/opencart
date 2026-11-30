@@ -17,7 +17,10 @@ final class NativeRefundGuard
 
     public function beforeReturn(string $route, array $args): void
     {
-        $method = substr($route, strrpos($route, '/') + 1);
+        $slash = strrpos($route, '/');
+        $dot = strrpos($route, '.');
+        $pos = max($slash === false ? -1 : $slash, $dot === false ? -1 : $dot);
+        $method = $pos >= 0 ? substr($route, $pos + 1) : $route;
         if ($method === 'addReturn') {
             $this->assertOrderAllowed((int) ($args[0]['order_id'] ?? 0));
         } else {
@@ -51,21 +54,17 @@ final class NativeRefundGuard
             return;
         }
         $query = $this->db->query('SELECT * FROM `' . Migrations::table('order') . '` WHERE `order_id` = ' . $orderId);
-        $order = $query->row;
-        $method = $order['payment_method'] ?? array();
-        if (is_string($method)) {
-            $method = json_decode($method, true);
-        }
-        if (($order['payment_code'] ?? '') === 'paymos.paymos'
-            || (is_array($method) && ($method['code'] ?? '') === 'paymos.paymos')) {
+        $order = is_array($query->row) ? $query->row : array();
+        if (RefundAdapter::paymentCodeFromOrder($order) === 'paymos.paymos'
+            || (($order['payment_code'] ?? '') === 'paymos.paymos')) {
             throw new \RuntimeException(self::ERROR_MESSAGE);
         }
-        // A paid invoice survives edits to the order's payment method.
-        $query = $this->db->query('SELECT * FROM `' . Migrations::table(Migrations::INVOICES_TABLE)
-            . '` WHERE `opencart_order_id` = ' . $orderId . ' LIMIT 1');
-        $invoice = $query->row;
-        if (in_array($invoice['status'] ?? '', array('paid', 'paid_over'), true)
-            || !empty($invoice['paid_late_noted'])) {
+        // A paid invoice survives edits to the order's payment method and
+        // survives earlier expired/cancelled renewal rows for the same order.
+        $query = $this->db->query('SELECT `id`, `status`, `paid_late_noted` FROM `' . Migrations::table(Migrations::INVOICES_TABLE)
+            . '` WHERE `opencart_order_id` = ' . $orderId
+            . " AND (`status` IN ('paid', 'paid_over') OR (`paid_late_noted` IS NOT NULL AND `paid_late_noted` <> '')) LIMIT 1");
+        if (!empty($query->row)) {
             throw new \RuntimeException(self::ERROR_MESSAGE);
         }
     }

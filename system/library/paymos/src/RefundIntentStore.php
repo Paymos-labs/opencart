@@ -101,7 +101,11 @@ final class RefundIntentStore implements RefundIntentStoreInterface, RefundCandi
             $this->db->query('COMMIT');
             return $result;
         } catch (\Throwable $error) {
-            $this->db->query('ROLLBACK');
+            try {
+                $this->db->query('ROLLBACK');
+            } catch (\Throwable $rollbackError) {
+                // Never mask the original failure if the connection dropped before rollback.
+            }
             throw $error;
         } finally {
             $this->inTransaction = false;

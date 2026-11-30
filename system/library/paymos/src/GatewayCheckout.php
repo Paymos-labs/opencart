@@ -5,7 +5,10 @@ declare(strict_types=1);
 namespace PaymosOpenCart;
 
 use Paymos\Client;
+use Paymos\Exception\ApiException;
 use Paymos\Exception\NotFoundException;
+use Paymos\Exception\ValidationException;
+use Paymos\Plugin\AmountGuard;
 use Paymos\Plugin\InvoicePresentation;
 use Paymos\Plugin\InvoiceRenewal;
 use Paymos\Plugin\InvoiceReplacement;
@@ -86,7 +89,7 @@ final class GatewayCheckout
         }
 
         if (is_array($existing)) {
-            $this->closeBeforeReplacing($orderId, $existing, $config);
+            $this->closeBeforeReplacing($orderId, $order, $existing, $config);
         }
 
         $renewCount = is_array($existing) && isset($existing['renew_count']) ? ((int) $existing['renew_count'] + 1) : 0;
@@ -112,7 +115,17 @@ final class GatewayCheckout
         $this->store->assertLocked($orderId);
         $this->store->save($intent);
 
-        $response = $this->client($config)->invoices()->create($payload);
+        try {
+            $response = $this->client($config)->invoices()->create($payload);
+        } catch (\Throwable $e) {
+            // Deterministic 400/422 validation rejection guarantees no invoice
+            // was created on the server; discard the pending intent under lock
+            // so the order is not permanently bricked in `creating`.
+            if (self::isDeterministicValidationError($e)) {
+                $this->discardPendingIntent($orderId, $externalOrderId);
+            }
+            throw $e;
+        }
         $row = $this->bindCreatedInvoice($orderId, $config, $intent, $response);
 
         return array(
@@ -173,9 +186,32 @@ final class GatewayCheckout
             $payload['products'] = $products;
         }
 
-        $response = $this->client($config, (string) $intent['environment'])->invoices()->create($payload);
+        try {
+            $response = $this->client($config, (string) $intent['environment'])->invoices()->create($payload);
+        } catch (\Throwable $e) {
+            if (self::isDeterministicValidationError($e)) {
+                $this->discardPendingIntent($orderId, (string) $intent['external_order_id']);
+            }
+            throw $e;
+        }
 
         return $this->bindCreatedInvoice($orderId, $config, $intent, $response);
+    }
+
+    private static function isDeterministicValidationError(\Throwable $e): bool
+    {
+        return $e instanceof ValidationException
+            || ($e instanceof ApiException && $e->statusCode() === 422);
+    }
+
+    private function discardPendingIntent($orderId, string $externalOrderId): void
+    {
+        try {
+            $this->store->assertLocked($orderId);
+            $this->store->deletePendingIntent($externalOrderId);
+        } catch (\Throwable $cleanupError) {
+            // Never mask the original validation failure or delete without lock.
+        }
     }
 
     /**
@@ -362,7 +398,7 @@ final class GatewayCheckout
      */
     private function snapshotMatches(array $row, $amount, $currency, Config $config)
     {
-        return (string) $row['amount'] === (string) $amount
+        return AmountGuard::amountsEqual((string) $row['amount'], (string) $amount)
             && strtoupper((string) $row['currency']) === strtoupper((string) $currency)
             && (string) $row['project_id'] === $config->projectId()
             && (string) $row['environment'] === $config->environment()
@@ -429,9 +465,10 @@ final class GatewayCheckout
      * no answer — leaves the order on its old invoice, notes it for manual
      * review and stops the checkout.
      *
+     * @param array<string, mixed> $order
      * @param array<string, mixed> $row
      */
-    private function closeBeforeReplacing($orderId, array $row, Config $config)
+    private function closeBeforeReplacing($orderId, array $order, array $row, Config $config)
     {
         $environment = (string) $row['environment'];
         $recorded = isset($row['status']) ? (string) $row['status'] : '';
@@ -454,12 +491,21 @@ final class GatewayCheckout
         }
 
         $this->store->assertLocked($orderId);
-        $this->opencart->addOrderHistory(
-            $orderId,
-            $config->statusId('confirming'),
-            'Paymos payment needs manual review. ' . $result->summary(),
-            false
-        );
+        // Keep the order's current status (never move to Processing/confirming,
+        // which deducts stock) and deduplicate identical review notes on retries.
+        $currentStatusId = isset($order['order_status_id']) && is_numeric($order['order_status_id']) && (int) $order['order_status_id'] > 0
+            ? (int) $order['order_status_id']
+            : $config->statusId('pending');
+        $note = 'Paymos payment needs manual review. ' . $result->summary();
+        if (!$this->opencart->hasOrderHistoryNote($orderId, $note)) {
+            $this->opencart->addOrderHistory(
+                $orderId,
+                $currentStatusId,
+                $note,
+                false,
+                true
+            );
+        }
 
         throw new InvoiceReplacementBlockedException($result);
     }

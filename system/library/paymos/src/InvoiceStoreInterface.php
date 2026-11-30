@@ -29,6 +29,11 @@ interface InvoiceStoreInterface
     public function updateStatus($paymosInvoiceId, $status);
 
     /**
+     * Remove an unbound `creating` intent after a deterministic 400/422 validation rejection.
+     */
+    public function deletePendingIntent($externalOrderId);
+
+    /**
      * @return array<int, array<string, mixed>>
      */
     public function findUnpaidRecent($limit, $sinceTimestamp);

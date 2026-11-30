@@ -11,7 +11,9 @@ interface OpenCartAdapterInterface
      */
     public function getOrder($orderId);
 
-    public function addOrderHistory($orderId, $orderStatusId, $comment, $notify = false);
+    public function addOrderHistory($orderId, $orderStatusId, $comment, $notify = false, $override = false);
+
+    public function hasOrderHistoryNote($orderId, $comment);
 
     public function log($message, array $context = array());
 

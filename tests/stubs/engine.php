@@ -35,7 +35,9 @@ namespace Opencart\System\Engine {
 
             public function __get($key)
             {
-                return null;
+                return is_object($this->registry) && method_exists($this->registry, 'get')
+                    ? $this->registry->get($key)
+                    : null;
             }
         }
     }

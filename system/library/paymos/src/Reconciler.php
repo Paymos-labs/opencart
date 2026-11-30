@@ -68,6 +68,10 @@ final class Reconciler
 
                     $checked++;
 
+                    if (StatusMapper::invoiceAction('', $this->field($invoice, array('status'))) === StatusMapper::ACTION_IGNORE) {
+                        return false;
+                    }
+
                     return (new CallbackProcessor($this->opencart, $this->store, new InMemoryEventStore(), $this->clientFactory))
                         ->applyTrustedInvoice($invoice, $row, $settings, $now);
                 });
@@ -103,21 +107,34 @@ final class Reconciler
      * @param array<string, mixed> $row
      * @param array<string, mixed> $invoice
      */
-    private function snapshotMatches(array $row, array $invoice)
+    private function snapshotMatches(array $row, array $invoice): bool
     {
-        return $this->matches((string) $row['project_id'], $this->field($invoice, array('project_id')))
-            && $this->matches((string) $row['external_order_id'], $this->field($invoice, array('order', 'external_id')))
-            && $this->amountMatches((string) $row['amount'], $this->field($invoice, array('order', 'amount')))
-            && $this->matches(strtoupper((string) $row['currency']), strtoupper($this->field($invoice, array('order', 'currency'))))
-            && StatusMapper::invoiceAction('', $this->field($invoice, array('status'))) !== StatusMapper::ACTION_IGNORE;
+        $environment = isset($row['environment']) && is_string($row['environment']) ? trim($row['environment']) : '';
+        if (!in_array($environment, array('sandbox', 'live'), true)) {
+            return false;
+        }
+        if (!array_key_exists('is_test', $invoice) || !is_bool($invoice['is_test'])
+            || $invoice['is_test'] !== ($environment === 'sandbox')) {
+            return false;
+        }
+        $status = trim($this->field($invoice, array('status')));
+        if ($status === '') {
+            return false;
+        }
+
+        return $this->matchesRequired((string) ($row['paymos_invoice_id'] ?? ''), $this->field($invoice, array('invoice_id')))
+            && $this->matchesRequired((string) ($row['project_id'] ?? ''), $this->field($invoice, array('project_id')))
+            && $this->matchesRequired((string) ($row['external_order_id'] ?? ''), $this->field($invoice, array('order', 'external_id')))
+            && $this->amountMatchesRequired((string) ($row['amount'] ?? ''), $this->field($invoice, array('order', 'amount')))
+            && $this->matchesRequired(strtoupper((string) ($row['currency'] ?? '')), strtoupper($this->field($invoice, array('order', 'currency'))));
     }
 
-    private function matches($expected, $actual)
+    private function matchesRequired($expected, $actual): bool
     {
         $expected = trim((string) $expected);
         $actual = trim((string) $actual);
 
-        return $expected === '' || $actual === '' || $expected === $actual;
+        return $expected !== '' && $actual !== '' && $expected === $actual;
     }
 
     /**
@@ -125,12 +142,12 @@ final class Reconciler
      * ("2500" for JPY, "33.100" for KWD) while an older snapshot may hold
      * "2500.00" — the same amount, which a string compare skipped on every run.
      */
-    private function amountMatches($expected, $actual)
+    private function amountMatchesRequired($expected, $actual): bool
     {
         $expected = trim((string) $expected);
         $actual = trim((string) $actual);
 
-        return $expected === '' || $actual === '' || AmountGuard::amountsEqual($expected, $actual);
+        return $expected !== '' && $actual !== '' && AmountGuard::amountsEqual($expected, $actual);
     }
 
     /**

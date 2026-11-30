@@ -5,12 +5,20 @@ declare(strict_types=1);
 namespace PaymosOpenCart;
 
 use Paymos\ClientConfig;
-use Paymos\Plugin\AesGcmEnvelope;
 use Paymos\Plugin\CredentialSet;
 
 final class Config
 {
     public const DEFAULT_BASE_URL = 'https://api.paymos.io';
+
+    /** @var array<string, int> */
+    public const DEFAULT_STATUS_IDS = array(
+        'pending' => 1,
+        'confirming' => 2,
+        'paid' => 5,
+        'failed' => 10,
+        'cancelled' => 7,
+    );
 
     /** @var array<string, mixed> */
     private static $testConfig = array();
@@ -20,6 +28,12 @@ final class Config
 
     /** @var array<string, array<string, string>>|null */
     private $encryptedEnvironments;
+
+    /** @var array<string, mixed>|null */
+    private $credentialsPayload;
+
+    /** @var bool */
+    private $credentialsLoaded = false;
 
     /**
      * @param array<string, mixed> $settings
@@ -128,22 +142,26 @@ final class Config
         return $secrets;
     }
 
+    public static function defaultStatusId(string $action): int
+    {
+        return isset(self::DEFAULT_STATUS_IDS[$action]) ? self::DEFAULT_STATUS_IDS[$action] : 1;
+    }
+
     public function statusId($action)
     {
+        $action = (string) $action;
         $key = 'payment_paymos_' . $action . '_status_id';
         $value = (int) $this->setting($key);
-        return $value > 0 ? $value : 1;
+        return $value > 0 ? $value : self::defaultStatusId($action);
     }
 
     public function hasRefundCapability(string $environment): bool
     {
         $environment = $this->normalizeEnvironment($environment);
-        $encoded = $this->setting('payment_paymos_credentials');
-        $key = $this->setting('payment_paymos_encryption_key');
-        if ($encoded === '' || $key === '') {
+        $payload = $this->credentialsPayload();
+        if ($payload === null) {
             return false;
         }
-        $payload = AesGcmEnvelope::open($encoded, $key, 'paymos-opencart-credentials-v1');
         $values = isset($payload['environments'][$environment]) ? $payload['environments'][$environment] : array();
         return isset($values['project_id'], $values['capabilities']) && is_array($values['capabilities'])
             && $values['project_id'] === $this->projectIdForEnvironment($environment)
@@ -225,13 +243,11 @@ final class Config
         if ($this->encryptedEnvironments !== null) {
             return $this->encryptedEnvironments;
         }
-        $encoded = $this->setting('payment_paymos_credentials');
-        $key = $this->setting('payment_paymos_encryption_key');
-        if ($encoded === '' || $key === '') {
+        $payload = $this->credentialsPayload();
+        if ($payload === null) {
             $this->encryptedEnvironments = array();
             return $this->encryptedEnvironments;
         }
-        $payload = AesGcmEnvelope::open($encoded, $key, 'paymos-opencart-credentials-v1');
         if (!isset($payload['schema'], $payload['environments'])
             || (int) $payload['schema'] !== 1
             || !is_array($payload['environments'])) {
@@ -239,6 +255,30 @@ final class Config
         }
         $this->encryptedEnvironments = CredentialSet::normalize($payload['environments']);
         return $this->encryptedEnvironments;
+    }
+
+    /** @return array<string, mixed>|null */
+    private function credentialsPayload(): ?array
+    {
+        if ($this->credentialsLoaded) {
+            return $this->credentialsPayload;
+        }
+        $encoded = $this->setting('payment_paymos_credentials');
+        $primaryKey = $this->setting('payment_paymos_encryption_key');
+        $legacyKey = $this->setting('payment_paymos_legacy_encryption_key');
+        if ($encoded === '' || ($primaryKey === '' && $legacyKey === '')) {
+            $this->credentialsPayload = null;
+            $this->credentialsLoaded = true;
+            return null;
+        }
+        $this->credentialsPayload = EncryptionKey::openEnvelope(
+            $encoded,
+            'paymos-opencart-credentials-v1',
+            $primaryKey,
+            $legacyKey
+        );
+        $this->credentialsLoaded = true;
+        return $this->credentialsPayload;
     }
 
     private function normalizeEnvironment($environment)
