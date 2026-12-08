@@ -835,6 +835,24 @@ function test_opencart_bug22_uninstall_drops_all_refund_tables_and_reconcile_ret
     sort($expected);
     assertSameValue($expected, $dropped, 'Clean uninstall must drop all 2 core and 5 refund tables.');
 
+    // BUG-1198: Non-empty invoice bindings prevent dropping financial tables even when refund intent table is empty.
+    $dbWithInvoices = new class {
+        public $dropped = array();
+        public function query($sql)
+        {
+            if (preg_match('/^DROP TABLE IF EXISTS `([^`]+)`/', $sql, $m)) {
+                $this->dropped[] = $m[1];
+            }
+            if (strpos($sql, 'paymos_invoice') !== false && strpos($sql, 'SELECT 1') === 0) {
+                return (object) array('num_rows' => 1, 'row' => array('1' => 1), 'rows' => array(array('1' => 1)));
+            }
+            return (object) array('num_rows' => 0, 'row' => array(), 'rows' => array());
+        }
+        public function escape($v) { return addslashes((string) $v); }
+    };
+    Installer::uninstall($dbWithInvoices);
+    assertSameValue(array(), $dbWithInvoices->dropped, 'Uninstall must preserve financial tables when paymos_invoice has rows.');
+
     // 2. Admin reconcile() catches missing encryption key / DB failure and returns JSON error (not HTML 500).
     $reg = new FakeAdminControllerRegistry(array('payment_paymos_credentials' => 'not-valid-envelope'));
     $reg->set('db', new class {

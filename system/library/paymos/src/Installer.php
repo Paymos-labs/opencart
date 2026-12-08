@@ -217,9 +217,18 @@ final class Installer
     public static function uninstall($db): void
     {
         self::ensureRefundSchema($db);
-        $query = $db->query('SELECT `operation_id` FROM `' . Migrations::table('paymos_refund_intent') . '` LIMIT 1');
-        if (!isset($query->num_rows) || (int) $query->num_rows > 0) {
-            return;
+        // Preserve financial bindings & refund history if ANY financial table is non-empty.
+        $historyTables = array(
+            Migrations::INVOICES_TABLE,
+            'paymos_refund_intent',
+            'paymos_refund_projection',
+            'paymos_refund_external',
+        );
+        foreach ($historyTables as $table) {
+            $query = $db->query('SELECT 1 FROM `' . Migrations::table($table) . '` LIMIT 1');
+            if (!isset($query->num_rows) || (int) $query->num_rows > 0) {
+                return;
+            }
         }
         Migrations::uninstall($db);
     }
