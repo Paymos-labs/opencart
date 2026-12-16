@@ -231,7 +231,7 @@ class Paymos extends \Opencart\System\Engine\Controller
             $json = self::reconcileResponse($result, $this->language->get('text_reconcile_success'));
         } catch (\Throwable $error) {
             $this->log->write('[Paymos] Reconcile failed: ' . $error->getMessage());
-            $json = ['error' => $error->getMessage() !== '' ? $error->getMessage() : 'Paymos reconcile failed.'];
+            $json = ['error' => 'Paymos reconcile failed.'];
         }
 
         $this->sendJson($json);

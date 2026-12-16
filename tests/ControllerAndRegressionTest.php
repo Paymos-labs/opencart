@@ -861,7 +861,8 @@ function test_opencart_bug22_uninstall_drops_all_refund_tables_and_reconcile_ret
     });
     (new \Opencart\Admin\Controller\Extension\Paymos\Payment\Paymos($reg))->reconcile();
     $json = json_decode($reg->get('response')->output, true);
-    assertSameValue('db_down_during_reconcile', $json['error'], 'reconcile() must return JSON error on uncaught throwable.');
+    assertSameValue('Paymos reconcile failed.', $json['error'], 'reconcile() must return safe generic JSON error on uncaught throwable without leaking internal details.');
+    assertTrueValue(strpos(implode("\n", $reg->get('log')->lines), 'db_down_during_reconcile') !== false, 'reconcile() must still log internal failure details server-side.');
 }
 
 function test_opencart_bug23_24_25_27_28_low_priority_fixes()
