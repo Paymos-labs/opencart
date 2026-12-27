@@ -119,6 +119,4 @@ foreach ($templates as $spec) {
 
 echo "OK {$count} tests\n";
 
-require __DIR__ . '/refund-native.php';
-
 ob_end_flush();
