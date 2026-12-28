@@ -15,7 +15,22 @@ if (!defined('DIR_EXTENSION')) {
         mkdir($_extRoot, 0777, true);
     }
     if (!is_link($_extRoot . 'paymos') && !file_exists($_extRoot . 'paymos')) {
-        symlink(dirname(__DIR__), $_extRoot . 'paymos');
+        if (!@symlink(dirname(__DIR__), $_extRoot . 'paymos')) {
+            if (DIRECTORY_SEPARATOR === '\\') {
+                $_linkPath = str_replace('/', '\\', $_extRoot . 'paymos');
+                $_targetPath = str_replace('/', '\\', dirname(__DIR__));
+                $_out = array();
+                $_rc = 0;
+                exec('cmd /c mklink /J ' . escapeshellarg($_linkPath) . ' ' . escapeshellarg($_targetPath) . ' 2>&1', $_out, $_rc);
+                unset($_linkPath, $_targetPath);
+                if ($_rc !== 0 && !is_dir($_extRoot . 'paymos')) {
+                    throw new RuntimeException('Failed to create OpenCart test extension link: ' . implode("\n", $_out));
+                }
+                unset($_out, $_rc);
+            } else {
+                symlink(dirname(__DIR__), $_extRoot . 'paymos');
+            }
+        }
     }
     define('DIR_EXTENSION', $_extRoot);
     unset($_extRoot);

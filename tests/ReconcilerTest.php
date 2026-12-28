@@ -470,3 +470,61 @@ function test_opencart_reconciler_reports_all_failures_as_error_with_api_detail_
     assertContainsValue('Orders completed: 1.', $partialResponse['warning'], 'Partial warning preserves completed count.');
     assertContainsValue('Upstream unavailable.', $partialResponse['warning'], 'Partial warning includes failure detail.');
 }
+
+function test_opencart_reconciler_blocks_cross_environment_rows_in_live_and_sandbox_modes()
+{
+    // 1. Sandbox row must NEVER settle when payment_paymos_mode is switched to live.
+    $sandboxStore = new InMemoryInvoiceStore();
+    $sandboxStore->save(array(
+        'opencart_order_id' => 42,
+        'paymos_invoice_id' => 'inv_123',
+        'external_order_id' => 'oc_42_0',
+        'environment' => 'sandbox',
+        'project_id' => 'prj_123',
+        'amount' => '100.00',
+        'currency' => 'USD',
+        'payment_url' => 'https://checkout.paymos.test/inv_123',
+        'status' => 'created',
+        'renew_count' => 0,
+        'created_at' => date('Y-m-d H:i:s', 1708990000),
+    ));
+    $sandboxAdapter = new FakeOpenCartAdapter();
+    $apiCalled = false;
+    $liveResult = (new Reconciler($sandboxStore, $sandboxAdapter, static function () use (&$apiCalled) {
+        $apiCalled = true;
+        return opencart_paid_client();
+    }))->runDetailed(opencart_settings(array('payment_paymos_mode' => 'live')), 1709000000);
+
+    assertSameValue(0, $liveResult['applied'], 'Reconciler in live mode must apply 0 sandbox rows.');
+    assertSameValue(0, $liveResult['failed'], 'Skipped cross-env row must not raise a reconcile error.');
+    assertFalseValue($apiCalled, 'Reconciler in live mode must skip sandbox rows before API calls.');
+    assertSameValue(0, count($sandboxAdapter->histories), 'Reconciler in live mode must never call addOrderHistory(paid) for sandbox rows.');
+    assertSameValue('created', $sandboxStore->findByOpenCartOrderId(42)['status'], 'Sandbox row status must remain unchanged.');
+    assertSameValue(1, count($sandboxAdapter->logs), 'Reconciler must log environment_mismatch.');
+    assertSameValue('environment_mismatch', $sandboxAdapter->logs[0]['context']['reason'], 'Log context must mark environment_mismatch.');
+
+    // 2. Live row must NEVER auto-settle when payment_paymos_mode is temporarily switched to sandbox.
+    $liveStore = new InMemoryInvoiceStore();
+    $liveStore->save(array(
+        'opencart_order_id' => 42,
+        'paymos_invoice_id' => 'inv_live_42',
+        'external_order_id' => 'oc_42_0',
+        'environment' => 'live',
+        'project_id' => 'prj_live_123',
+        'amount' => '100.00',
+        'currency' => 'USD',
+        'payment_url' => 'https://checkout.paymos.test/inv_live_42',
+        'status' => 'created',
+        'renew_count' => 0,
+        'created_at' => date('Y-m-d H:i:s', 1708990000),
+    ));
+    $liveAdapter = new FakeOpenCartAdapter();
+    $sandboxResult = (new Reconciler($liveStore, $liveAdapter, static function () {
+        throw new RuntimeException('Live row must be skipped while active mode is sandbox.');
+    }))->runDetailed(opencart_settings(array('payment_paymos_mode' => 'sandbox')), 1709000000);
+
+    assertSameValue(0, $sandboxResult['applied'], 'Reconciler in sandbox mode must apply 0 live rows.');
+    assertSameValue(0, count($liveAdapter->histories), 'Reconciler in sandbox mode must never auto-pay live orders.');
+    assertSameValue('created', $liveStore->findByOpenCartOrderId(42)['status'], 'Live snapshot must remain open.');
+    assertSameValue('environment_mismatch', $liveAdapter->logs[0]['context']['reason'], 'Live-in-sandbox reconcile must log environment_mismatch.');
+}

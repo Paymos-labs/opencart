@@ -406,3 +406,119 @@ function test_opencart_callback_answers_409_while_the_event_is_still_being_proce
     assertFalseValue($events->remember('evt_inflight', 604800), 'the retry must not release the lock the first delivery still holds.');
     assertSameValue(0, count($adapter->histories), 'nothing may be applied while the event is in flight.');
 }
+
+function test_opencart_callback_blocks_sandbox_settlement_when_active_mode_is_live()
+{
+    $store = opencart_store_with_status('created');
+    $adapter = new FakeOpenCartAdapter();
+    $adapter->orders[42] = opencart_order(array('order_status_id' => 1));
+    $events = new InMemoryEventStore();
+    $processor = new CallbackProcessor($adapter, $store, $events, static function () {
+        throw new RuntimeException('Cross-env mismatch must block before reverse verification.');
+    });
+
+    $liveSettings = opencart_settings(array('payment_paymos_mode' => 'live'));
+    $body = json_encode(opencart_invoice_event('evt_sbx_in_live', 'invoice.paid', 'paid'));
+    $sig = opencart_signed_header('whsec_sandbox', $body, 1709000000);
+
+    $first = $processor->handle($body, $sig, $liveSettings, 1709000000);
+    assertSameValue(200, $first->statusCode(), 'Sandbox paid while active mode is live must return non-5xx 200.');
+    assertContainsValue('environment_mismatch', $first->body(), 'Response body must identify environment_mismatch.');
+    assertSameValue('created', $store->findByExternalOrderId('oc_42_0')['status'], 'Snapshot must remain non-paid.');
+    $paidWrites = array_filter($adapter->histories, static function ($row) { return $row['order_status_id'] === 5; });
+    assertSameValue(0, count($paidWrites), 'Sandbox paid in live mode must NEVER transition order to paid (5).');
+    assertSameValue(1, count($adapter->histories), 'Manual-review note must be written once.');
+    assertSameValue(1, $adapter->histories[0]['order_status_id'], 'Review note must preserve current order status (1).');
+    assertTrueValue($adapter->histories[0]['override'], 'Review note must pass override=true.');
+    assertContainsValue('sandbox', $adapter->histories[0]['comment'], 'Review note must identify attempt environment.');
+    assertContainsValue('live', $adapter->histories[0]['comment'], 'Review note must identify active environment.');
+
+    // Duplicate redelivery is deduplicated cleanly; a second distinct paid_over event does not duplicate the review note.
+    $retry = $processor->handle($body, $sig, $liveSettings, 1709000000);
+    assertSameValue(200, $retry->statusCode(), 'Retry of committed mismatch event must return 200.');
+    assertTrueValue($retry->isDuplicate(), 'Retry must be flagged duplicate.');
+
+    $paidOver = json_encode(opencart_invoice_event('evt_sbx_over_in_live', 'invoice.paid_over', 'paid_over'));
+    $overRes = $processor->handle($paidOver, opencart_signed_header('whsec_sandbox', $paidOver, 1709000000), $liveSettings, 1709000000);
+    assertSameValue(200, $overRes->statusCode(), 'Second paid_over mismatch must return 200.');
+    assertSameValue(1, count($adapter->histories), 'Identical environment mismatch review note must be idempotent.');
+
+    // Non-settlement sandbox event while mode=live must not touch order history or snapshot.
+    $confirming = json_encode(opencart_invoice_event('evt_sbx_conf_in_live', 'invoice.confirming', 'confirming'));
+    $confRes = $processor->handle($confirming, opencart_signed_header('whsec_sandbox', $confirming, 1709000000), $liveSettings, 1709000000);
+    assertSameValue(200, $confRes->statusCode(), 'Non-settlement mismatch must return 200.');
+    assertSameValue(1, count($adapter->histories), 'Non-settlement mismatch must not add order history.');
+    assertSameValue('created', $store->findByExternalOrderId('oc_42_0')['status'], 'Non-settlement mismatch must not update snapshot.');
+}
+
+function test_opencart_callback_holds_live_settlement_when_active_mode_is_sandbox()
+{
+    $store = new InMemoryInvoiceStore();
+    $store->save(array(
+        'opencart_order_id' => 42,
+        'paymos_invoice_id' => 'inv_live_42',
+        'external_order_id' => 'oc_42_0',
+        'environment' => 'live',
+        'project_id' => 'prj_live_123',
+        'amount' => '100.00',
+        'currency' => 'USD',
+        'payment_url' => 'https://checkout.paymos.test/inv_live_42',
+        'status' => 'created',
+        'renew_count' => 0,
+    ));
+    $adapter = new FakeOpenCartAdapter();
+    $adapter->orders[42] = opencart_order(array('order_status_id' => 1));
+
+    $body = json_encode(opencart_invoice_event('evt_live_in_sbx', 'invoice.paid', 'paid', array(
+        'data' => array(
+            'invoice_id' => 'inv_live_42',
+            'project_id' => 'prj_live_123',
+            'is_test' => false,
+        ),
+    )));
+    $result = (new CallbackProcessor($adapter, $store, new InMemoryEventStore()))->handle(
+        $body,
+        opencart_signed_header('whsec_live', $body, 1709000000),
+        opencart_settings(array('payment_paymos_mode' => 'sandbox')),
+        1709000000
+    );
+
+    assertSameValue(200, $result->statusCode(), 'Live payment during sandbox mode must return non-5xx 200.');
+    assertContainsValue('environment_mismatch', $result->body(), 'Response must indicate environment_mismatch.');
+    assertSameValue('created', $store->findByExternalOrderId('oc_42_0')['status'], 'Live snapshot must stay open, not overwritten to paid or failed.');
+    assertSameValue(1, count($adapter->histories), 'Live-in-sandbox must record one manual-review note.');
+    assertSameValue(1, $adapter->histories[0]['order_status_id'], 'Live-in-sandbox must not transition to paid (5) or failed (10).');
+    assertContainsValue('inv_live_42', $adapter->histories[0]['comment'], 'Review note must name live Paymos invoice.');
+}
+
+function test_opencart_callback_rejects_missing_null_and_non_boolean_is_test()
+{
+    $cases = array(
+        'missing' => '__MISSING__',
+        'null' => null,
+        'string_true' => 'true',
+        'string_false' => 'false',
+        'int_one' => 1,
+        'int_zero' => 0,
+    );
+
+    foreach ($cases as $label => $badValue) {
+        $store = opencart_store_with_status('created');
+        $adapter = new FakeOpenCartAdapter();
+        $event = opencart_invoice_event('evt_istest_' . $label, 'invoice.paid', 'paid');
+        if ($badValue === '__MISSING__') {
+            unset($event['data']['is_test']);
+        } else {
+            $event['data']['is_test'] = $badValue;
+        }
+        $body = json_encode($event);
+
+        $result = (new CallbackProcessor($adapter, $store, new InMemoryEventStore(), static function () {
+            throw new RuntimeException('Strict is_test must fail before API call.');
+        }))->handle($body, opencart_signed_header('whsec_sandbox', $body, 1709000000), opencart_settings(), 1709000000);
+
+        assertSameValue(400, $result->statusCode(), $label . ': invalid/missing is_test must fail closed with 400.');
+        assertSameValue(0, count($adapter->histories), $label . ': invalid/missing is_test must not mutate order history.');
+        assertSameValue('created', $store->findByExternalOrderId('oc_42_0')['status'], $label . ': snapshot must remain unchanged.');
+    }
+}

@@ -6,6 +6,7 @@ namespace PaymosOpenCart;
 
 use Paymos\Client;
 use Paymos\Plugin\AmountGuard;
+use Paymos\Plugin\EnvironmentGuard;
 use Paymos\Plugin\StatusMapper;
 
 final class Reconciler
@@ -56,9 +57,26 @@ final class Reconciler
                         // next checkout of the order replays and binds it.
                         || GatewayCheckout::isPendingIntent($fresh)) { return false; }
                     $row = $fresh;
-                    $invoice = $this->client((string) $row['environment'], $settings)->invoices()->get((string) $row['paymos_invoice_id']);
+                    $activeEnvironment = Config::fromSettings($settings)->environment();
+                    $rowEnvironment = isset($row['environment']) && is_string($row['environment']) ? $row['environment'] : '';
+                    if (!EnvironmentGuard::isSettlementAllowed($rowEnvironment, $activeEnvironment)) {
+                        $invoiceId = isset($row['paymos_invoice_id']) && is_scalar($row['paymos_invoice_id'])
+                            ? (string) $row['paymos_invoice_id']
+                            : '';
+                        $this->opencart->log('Paymos reconcile skipped row due to environment mismatch.', array(
+                            'reason' => 'environment_mismatch',
+                            'invoice' => $invoiceId,
+                            'order_id' => (int) $row['opencart_order_id'],
+                            'attempt_environment' => EnvironmentGuard::normalize($rowEnvironment),
+                            'active_environment' => EnvironmentGuard::normalize($activeEnvironment),
+                            'note' => EnvironmentGuard::mismatchNote($invoiceId, $rowEnvironment, $activeEnvironment),
+                            'row' => $row,
+                        ));
+                        return false;
+                    }
+                    $invoice = $this->client($rowEnvironment, $settings)->invoices()->get((string) $row['paymos_invoice_id']);
                     $this->store->assertLocked($row['opencart_order_id']);
-                    if (!$this->snapshotMatches($row, $invoice)) {
+                    if (!$this->snapshotMatches($row, $invoice, $activeEnvironment)) {
                         $this->opencart->log('Paymos reconcile skipped invoice snapshot mismatch.', array(
                             'invoice' => $invoice,
                             'row' => $row,
@@ -107,14 +125,14 @@ final class Reconciler
      * @param array<string, mixed> $row
      * @param array<string, mixed> $invoice
      */
-    private function snapshotMatches(array $row, array $invoice): bool
+    private function snapshotMatches(array $row, array $invoice, ?string $activeEnvironment = null): bool
     {
         $environment = isset($row['environment']) && is_string($row['environment']) ? trim($row['environment']) : '';
-        if (!in_array($environment, array('sandbox', 'live'), true)) {
+        $isTest = array_key_exists('is_test', $invoice) ? $invoice['is_test'] : null;
+        if (!EnvironmentGuard::matchesIsTest($isTest, $environment)) {
             return false;
         }
-        if (!array_key_exists('is_test', $invoice) || !is_bool($invoice['is_test'])
-            || $invoice['is_test'] !== ($environment === 'sandbox')) {
+        if ($activeEnvironment !== null && !EnvironmentGuard::isSettlementAllowed($environment, $activeEnvironment)) {
             return false;
         }
         $status = trim($this->field($invoice, array('status')));

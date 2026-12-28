@@ -11,6 +11,7 @@ use Paymos\Exception\EventInProgressException;
 use Paymos\Exception\SignatureMismatchException;
 use Paymos\Exception\TimestampSkewException;
 use Paymos\Plugin\AmountGuard;
+use Paymos\Plugin\EnvironmentGuard;
 use Paymos\Plugin\InvoiceReverseVerifier;
 use Paymos\Plugin\StatusMapper;
 use Paymos\Webhook\EventStoreInterface;
@@ -81,8 +82,16 @@ final class CallbackProcessor
             }
 
             $this->assertPayloadEnvironment($event, $environment);
-            $this->applyVerifiedEvent($event, $environment, $settings, true);
+            $mismatchOutcome = null;
+            $this->applyVerifiedEvent($event, $environment, $settings, true, $mismatchOutcome);
             $this->commitEvent();
+
+            if ($mismatchOutcome === 'manual_review') {
+                return new CallbackResult(200, 'Manual review: environment_mismatch');
+            }
+            if ($mismatchOutcome === 'ignored') {
+                return new CallbackResult(200, 'Ignored: environment_mismatch');
+            }
 
             return new CallbackResult(200, 'OK');
         } catch (DuplicateEventException $e) {
@@ -198,13 +207,17 @@ final class CallbackProcessor
             'data' => $invoice,
         ));
 
-        return $this->applyLockedEventToOpenCart($event, (string) $row['environment'], $row, $settings, false);
+        $environment = isset($row['environment']) && is_scalar($row['environment']) ? (string) $row['environment'] : '';
+        $this->assertPayloadEnvironment($event, $environment);
+
+        return $this->applyLockedEventToOpenCart($event, $environment, $row, $settings, false);
     }
 
     /**
      * @param array<string, mixed> $settings
+     * @param string|null $mismatchOutcome
      */
-    private function applyVerifiedEvent(WebhookEvent $event, $environment, array $settings, $reverseVerify)
+    private function applyVerifiedEvent(WebhookEvent $event, $environment, array $settings, $reverseVerify, &$mismatchOutcome = null)
     {
         $externalOrderId = $event->externalOrderId();
         if ($externalOrderId === '') {
@@ -216,30 +229,73 @@ final class CallbackProcessor
             throw new WebhookPayloadException('Paymos OpenCart invoice snapshot was not found.');
         }
 
-        return $this->applyEventToOpenCart($event, $environment, $row, $settings, $reverseVerify);
+        return $this->applyEventToOpenCart($event, $environment, $row, $settings, $reverseVerify, $mismatchOutcome);
     }
 
     /**
      * @param array<string, mixed> $row
      * @param array<string, mixed> $settings
+     * @param string|null $mismatchOutcome
      */
-    private function applyEventToOpenCart(WebhookEvent $event, $environment, array $row, array $settings, $reverseVerify)
+    private function applyEventToOpenCart(WebhookEvent $event, $environment, array $row, array $settings, $reverseVerify, &$mismatchOutcome = null)
     {
-        return $this->invoiceStore->synchronized($row['opencart_order_id'], function () use ($event, $environment, $row, $settings, $reverseVerify) {
+        return $this->invoiceStore->synchronized($row['opencart_order_id'], function () use ($event, $environment, $row, $settings, $reverseVerify, &$mismatchOutcome) {
             $fresh = $this->invoiceStore->findByExternalOrderId($event->externalOrderId());
             if (!is_array($fresh) || (int) $fresh['opencart_order_id'] !== (int) $row['opencart_order_id']) {
                 throw new WebhookPayloadException('Paymos invoice snapshot changed while acquiring its lock.');
             }
-            return $this->applyLockedEventToOpenCart($event, $environment, $fresh, $settings, $reverseVerify);
+            return $this->applyLockedEventToOpenCart($event, $environment, $fresh, $settings, $reverseVerify, $mismatchOutcome);
         });
     }
 
-    private function applyLockedEventToOpenCart(WebhookEvent $event, $environment, array $row, array $settings, $reverseVerify)
+    private function applyLockedEventToOpenCart(WebhookEvent $event, $environment, array $row, array $settings, $reverseVerify, &$mismatchOutcome = null)
     {
         $config = Config::fromSettings($settings);
         $this->assertRowMatchesEvent($row, $event, $environment);
 
         $action = StatusMapper::invoiceAction($event->type(), $event->status());
+        $activeEnvironment = $config->environment();
+        if (!EnvironmentGuard::isSettlementAllowed($environment, $activeEnvironment)) {
+            $note = EnvironmentGuard::mismatchNote($event->invoiceId(), $environment, $activeEnvironment);
+            $isSettlement = ($action === StatusMapper::ACTION_PAYMENT_COMPLETE);
+            $mismatchOutcome = $isSettlement ? 'manual_review' : 'ignored';
+
+            $this->opencart->log(
+                $isSettlement
+                    ? 'Paymos blocked settlement due to environment mismatch.'
+                    : 'Paymos ignored event due to environment mismatch.',
+                array(
+                    'reason' => 'environment_mismatch',
+                    'invoice' => $event->invoiceId(),
+                    'order_id' => (int) $row['opencart_order_id'],
+                    'attempt_environment' => EnvironmentGuard::normalize($environment),
+                    'active_environment' => EnvironmentGuard::normalize($activeEnvironment),
+                    'event_type' => $event->type(),
+                    'note' => $note,
+                )
+            );
+
+            if ($isSettlement) {
+                $order = $this->opencart->getOrder((int) $row['opencart_order_id']);
+                if (count($order) > 0) {
+                    $currentStatusId = (int) $this->scalar($order, 'order_status_id', $config->statusId('pending'));
+                    if ($currentStatusId <= 0) {
+                        $currentStatusId = $config->statusId('pending');
+                    }
+                    if (!$this->opencart->hasOrderHistoryNote((int) $row['opencart_order_id'], $note)) {
+                        $this->opencart->addOrderHistory(
+                            (int) $row['opencart_order_id'],
+                            $currentStatusId,
+                            $note,
+                            false,
+                            true
+                        );
+                    }
+                }
+            }
+
+            return false;
+        }
         if ($action !== StatusMapper::ACTION_NOTE_PAID_LATE
             && StatusMapper::isFinalStatus(isset($row['status']) ? (string) $row['status'] : '')) {
             return false;
@@ -437,16 +493,11 @@ final class CallbackProcessor
 
     private function assertPayloadEnvironment(WebhookEvent $event, $environment)
     {
-        $isTest = $event->isTest();
-        if ($isTest === null) {
-            return;
-        }
-
-        if ($environment === 'sandbox' && $isTest !== true) {
-            throw new WebhookPayloadException('Sandbox webhook payload is not marked as test.');
-        }
-        if ($environment === 'live' && $isTest !== false) {
-            throw new WebhookPayloadException('Live webhook payload is marked as test.');
+        $payload = $event->toArray();
+        $data = isset($payload['data']) && is_array($payload['data']) ? $payload['data'] : array();
+        $isTest = array_key_exists('is_test', $data) ? $data['is_test'] : null;
+        if (!EnvironmentGuard::matchesIsTest($isTest, $environment)) {
+            throw new WebhookPayloadException('Paymos webhook payload is_test does not match verified environment.');
         }
     }
 
