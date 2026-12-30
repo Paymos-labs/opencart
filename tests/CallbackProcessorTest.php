@@ -522,3 +522,179 @@ function test_opencart_callback_rejects_missing_null_and_non_boolean_is_test()
         assertSameValue('created', $store->findByExternalOrderId('oc_42_0')['status'], $label . ': snapshot must remain unchanged.');
     }
 }
+
+function test_opencart_callback_accepts_dashboard_refund_with_200_dedup_and_idempotent_audit_note()
+{
+    $f = opencart_refund_fixture();
+    $events = new InMemoryEventStore();
+    $processor = new CallbackProcessor($f['native'], $f['invoices'], $events, $f['factory'], $f['adapter']);
+
+    $payload = array(
+        'event_id' => 'evt_oc_dash_refund_1',
+        'event_type' => 'withdrawal.completed',
+        'version' => 1,
+        'occurred_at' => 1709000000,
+        'data' => array(
+            'type' => 'refund',
+            'withdrawal_id' => 'wd_dash_oc_1',
+            'invoice_id' => 'inv_123',
+            'project_id' => 'prj_123',
+            'is_test' => true,
+            'status' => 'completed',
+            'external_order_id' => 'dashboard_ext_1',
+        ),
+    );
+    $body = json_encode($payload);
+    $sig = opencart_signed_header('whsec_sandbox', $body, 1709000000);
+
+    $first = $processor->handle($body, $sig, $f['settings'], 1709000000);
+    assertSameValue(200, $first->statusCode(), 'Dashboard refund webhook must return HTTP 200 OK instead of 400.');
+    assertFalseValue($first->isDuplicate(), 'First delivery is not a duplicate.');
+    assertSameValue(1, count($f['native']->calls), 'Dashboard refund must record one audit history note on order 42.');
+    assertSameValue(5, $f['native']->calls[0][1], 'Dashboard refund must preserve order status without money/stock movement.');
+    assertContainsValue('[paymos-dashboard-refund:wd_dash_oc_1]', $f['native']->calls[0][2], 'Audit note must include Dashboard refund marker.');
+    assertSameValue(0, count($f['server']->requests), 'Dashboard refund must perform zero API requests.');
+    assertSameValue(0, count($f['db']->tables['paymos_refund_intent']), 'Dashboard refund must create zero local refund intents.');
+
+    $second = $processor->handle($body, $sig, $f['settings'], 1709000000);
+    assertSameValue(200, $second->statusCode(), 'Redelivery must return HTTP 200 OK.');
+    assertTrueValue($second->isDuplicate(), 'Committed Dashboard refund must deduplicate on redelivery.');
+    assertSameValue(1, count($f['native']->calls), 'Redelivery must not duplicate audit history note.');
+
+    // A second distinct event for the same withdrawal_id also succeeds with 200 and no duplicate order note.
+    $payload['event_id'] = 'evt_oc_dash_refund_2';
+    $payload['event_type'] = 'withdrawal.processing';
+    $body2 = json_encode($payload);
+    $third = $processor->handle($body2, opencart_signed_header('whsec_sandbox', $body2, 1709000000), $f['settings'], 1709000000);
+    assertSameValue(200, $third->statusCode(), 'Distinct event for same Dashboard withdrawal returns 200 OK.');
+    assertSameValue(1, count($f['native']->calls), 'Audit note must be idempotent per withdrawal_id across event types.');
+
+    // Mismatched is_test or malformed ID fails closed with 400 and does NOT commit dedup.
+    $badEnv = $payload;
+    $badEnv['event_id'] = 'evt_oc_dash_bad_env';
+    $badEnv['data']['is_test'] = false;
+    $badEnvBody = json_encode($badEnv);
+    $badEnvSig = opencart_signed_header('whsec_sandbox', $badEnvBody, 1709000000);
+    assertSameValue(400, $processor->handle($badEnvBody, $badEnvSig, $f['settings'], 1709000000)->statusCode(), 'Mismatched is_test must return 400.');
+    assertSameValue(400, $processor->handle($badEnvBody, $badEnvSig, $f['settings'], 1709000000)->statusCode(), 'Rejected mismatch must not commit dedup.');
+
+    $badId = $payload;
+    $badId['event_id'] = 'evt_oc_dash_bad_id';
+    $badId['data']['withdrawal_id'] = 'bad id/1';
+    $badIdBody = json_encode($badId);
+    assertSameValue(400, $processor->handle($badIdBody, opencart_signed_header('whsec_sandbox', $badIdBody, 1709000000), $f['settings'], 1709000000)->statusCode(), 'Malformed withdrawal_id must return 400.');
+}
+
+function test_opencart_callback_terminal_order_guard_blocks_all_actions_and_deduplicates_paid_note()
+{
+    foreach (array('cancelled' => 7, 'failed' => 10) as $label => $terminalStatusId) {
+        $store = opencart_store_with_status('created');
+        $adapter = new FakeOpenCartAdapter();
+        $adapter->orders[42] = opencart_order(array('order_status_id' => $terminalStatusId));
+        $events = new InMemoryEventStore();
+
+        // 1. Non-terminal mid-flight events: confirming, awaiting_payment, underpaid_waiting.
+        $noApiProcessor = new CallbackProcessor($adapter, $store, $events, static function () {
+            throw new RuntimeException('Mid-flight events must not call Paymos API.');
+        });
+        foreach (array(
+            array('evt_oc_term_conf_' . $label, 'invoice.confirming', 'confirming'),
+            array('evt_oc_term_await_' . $label, 'invoice.awaiting_payment', 'awaiting_payment'),
+            array('evt_oc_term_uw_' . $label, 'invoice.underpaid_waiting', 'underpaid_waiting'),
+        ) as $spec) {
+            $body = json_encode(opencart_invoice_event($spec[0], $spec[1], $spec[2]));
+            $res = $noApiProcessor->handle($body, opencart_signed_header('whsec_sandbox', $body, 1709000000), opencart_settings(), 1709000000);
+            assertSameValue(200, $res->statusCode(), $label . '/' . $spec[1] . ': returns HTTP 200.');
+            assertSameValue(0, count($adapter->histories), $label . '/' . $spec[1] . ': skips addOrderHistory().');
+            assertSameValue($terminalStatusId, $adapter->orders[42]['order_status_id'], $label . '/' . $spec[1] . ': preserves terminal status.');
+            assertSameValue('created', $store->findByExternalOrderId('oc_42_0')['status'], $label . '/' . $spec[1] . ': snapshot remains open.');
+        }
+
+        // 2. Cross-terminal cancel and fail actions also skip addOrderHistory().
+        foreach (array(
+            array('evt_oc_term_cancel_' . $label, 'invoice.cancelled', 'cancelled'),
+            array('evt_oc_term_fail_' . $label, 'invoice.underpaid', 'underpaid'),
+        ) as $spec) {
+            $termClient = new Client(new ClientConfig('pk_test_123', 'sk_test_123', 'https://api.paymos.test'), new MockTransport(array(
+                new HttpResponse(200, json_encode(opencart_invoice_event('unused', $spec[1], $spec[2])['data']), array()),
+            )));
+            $termProcessor = new CallbackProcessor($adapter, $store, $events, static function () use ($termClient) {
+                return $termClient;
+            });
+            $body = json_encode(opencart_invoice_event($spec[0], $spec[1], $spec[2]));
+            $res = $termProcessor->handle($body, opencart_signed_header('whsec_sandbox', $body, 1709000000), opencart_settings(), 1709000000);
+            assertSameValue(200, $res->statusCode(), $label . '/' . $spec[1] . ': returns HTTP 200.');
+            assertSameValue(0, count($adapter->histories), $label . '/' . $spec[1] . ': skips addOrderHistory().');
+            assertSameValue($terminalStatusId, $adapter->orders[42]['order_status_id'], $label . '/' . $spec[1] . ': preserves terminal status.');
+        }
+
+        // 3. paid after confirming must NOT reopen to paid (5), records one internal audit note (override=true),
+        //    preserves $terminalStatusId, skips invoiceStore->updateStatus(), and returns HTTP 200.
+        $paidProcessor = new CallbackProcessor($adapter, $store, $events, static function () {
+            return opencart_paid_client();
+        });
+        $paidBody = json_encode(opencart_invoice_event('evt_oc_term_paid_' . $label, 'invoice.paid', 'paid'));
+        $paidSig = opencart_signed_header('whsec_sandbox', $paidBody, 1709000000);
+        $paidRes = $paidProcessor->handle($paidBody, $paidSig, opencart_settings(), 1709000000);
+
+        assertSameValue(200, $paidRes->statusCode(), $label . ': paid on terminal order returns HTTP 200 without throwing.');
+        assertSameValue($terminalStatusId, $adapter->orders[42]['order_status_id'], $label . ': order stays in terminal status (never paid 5).');
+        assertSameValue('created', $store->findByExternalOrderId('oc_42_0')['status'], $label . ': snapshot skips updateStatus() and stays non-paid.');
+        assertSameValue(1, count($adapter->histories), $label . ': writes exactly one internal audit note.');
+        assertSameValue($terminalStatusId, $adapter->histories[0]['order_status_id'], $label . ': audit note preserves current terminal status.');
+        assertFalseValue($adapter->histories[0]['notify'], $label . ': audit note does not email customer.');
+        assertTrueValue($adapter->histories[0]['override'], $label . ': audit note passes override=true.');
+        assertContainsValue('inv_123', $adapter->histories[0]['comment'], $label . ': audit note names invoice.');
+        assertContainsValue('manual review', $adapter->histories[0]['comment'], $label . ': audit note flags manual review.');
+
+        // 4. Redelivery of the same event_id deduplicates cleanly.
+        $paidDup = $paidProcessor->handle($paidBody, $paidSig, opencart_settings(), 1709000000);
+        assertSameValue(200, $paidDup->statusCode(), $label . ': redelivery returns HTTP 200.');
+        assertTrueValue($paidDup->isDuplicate(), $label . ': dedup was committed.');
+        assertSameValue(1, count($adapter->histories), $label . ': redelivery adds no duplicate note.');
+
+        // 5. Distinct paid_over event deduplicates via hasOrderHistoryNote().
+        $paidOverProcessor = new CallbackProcessor($adapter, $store, $events, static function () {
+            return new Client(new ClientConfig('pk_test_123', 'sk_test_123', 'https://api.paymos.test'), new MockTransport(array(
+                new HttpResponse(200, json_encode(opencart_invoice_event('unused', 'invoice.paid_over', 'paid_over')['data']), array()),
+            )));
+        });
+        $paidOverBody = json_encode(opencart_invoice_event('evt_oc_term_paid_over_' . $label, 'invoice.paid_over', 'paid_over'));
+        $paidOverRes = $paidOverProcessor->handle($paidOverBody, opencart_signed_header('whsec_sandbox', $paidOverBody, 1709000000), opencart_settings(), 1709000000);
+        assertSameValue(200, $paidOverRes->statusCode(), $label . ': distinct paid_over returns HTTP 200.');
+        assertSameValue(1, count($adapter->histories), $label . ': hasOrderHistoryNote() deduplicates audit note.');
+        assertSameValue($terminalStatusId, $adapter->orders[42]['order_status_id'], $label . ': terminal status stays intact.');
+        assertSameValue('created', $store->findByExternalOrderId('oc_42_0')['status'], $label . ': snapshot stays non-paid.');
+    }
+
+    // Edge cases: status 0, pending (1), and misconfigured cancelled == pending must NOT block normal settlement.
+    foreach (array(
+        'status_zero' => array('order_status_id' => 0, 'settings' => array()),
+        'status_pending' => array('order_status_id' => 1, 'settings' => array()),
+        'cancelled_equals_pending' => array('order_status_id' => 1, 'settings' => array('payment_paymos_cancelled_status_id' => '1')),
+    ) as $caseLabel => $cfg) {
+        $store = opencart_store_with_status('created');
+        $adapter = new FakeOpenCartAdapter();
+        $adapter->orders[42] = opencart_order(array('order_status_id' => $cfg['order_status_id']));
+        $processor = new CallbackProcessor($adapter, $store, new InMemoryEventStore(), static function () {
+            return opencart_paid_client();
+        });
+        $body = json_encode(opencart_invoice_event('evt_oc_edge_' . $caseLabel, 'invoice.paid', 'paid'));
+        $res = $processor->handle($body, opencart_signed_header('whsec_sandbox', $body, 1709000000), opencart_settings($cfg['settings']), 1709000000);
+        assertSameValue(200, $res->statusCode(), $caseLabel . ': normal paid succeeds with HTTP 200.');
+        assertSameValue(5, $adapter->orders[42]['order_status_id'], $caseLabel . ': order transitions to paid (5).');
+        assertSameValue('paid', $store->findByExternalOrderId('oc_42_0')['status'], $caseLabel . ': snapshot updates to paid.');
+    }
+
+    // Cancelled order with modified total still returns HTTP 200 (not 400 retry storm) and preserves cancelled status.
+    $mmStore = opencart_store_with_status('created');
+    $mmAdapter = new FakeOpenCartAdapter();
+    $mmAdapter->orders[42] = opencart_order(array('order_status_id' => 7, 'total' => '150.00'));
+    $mmBody = json_encode(opencart_invoice_event('evt_oc_cancel_mm', 'invoice.paid', 'paid'));
+    $mmRes = (new CallbackProcessor($mmAdapter, $mmStore, new InMemoryEventStore(), static function () {
+        return opencart_paid_client();
+    }))->handle($mmBody, opencart_signed_header('whsec_sandbox', $mmBody, 1709000000), opencart_settings(), 1709000000);
+    assertSameValue(200, $mmRes->statusCode(), 'Cancelled order with modified total returns HTTP 200 without retry storm.');
+    assertSameValue(7, $mmAdapter->orders[42]['order_status_id'], 'Cancelled order stays cancelled (7).');
+    assertSameValue(1, count($mmAdapter->histories), 'Records one internal audit note.');
+}

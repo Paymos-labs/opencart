@@ -713,10 +713,39 @@ function test_opencart_refund_callback_unknown_id_does_not_become_a_binding()
     $f['adapter']->callback($event, 'sandbox');
     assertSameValue('wd_1', $f['store']->getIntent($intent->operationId())->withdrawalId(), 'A fresh same-key replay, not callback ID, supplies binding.');
     assertSameValue(1, count($f['server']->refunds), 'Unknown callback cannot create new cash.');
+
+    // D8-08: Unbound Dashboard-initiated refund returns cleanly with one idempotent audit note and zero HTTP/intent/money writes.
     $data['external_order_id'] = 'foreign-key'; $data['withdrawal_id'] = 'wd_unbound';
-    opencart_refund_throws(static function () use ($f, $data) {
-        $f['adapter']->callback(new WebhookEvent(array('event_type' => 'withdrawal.completed', 'data' => $data)), 'sandbox');
-    }, 'unbound_requires_review');
+    $requestsBefore = count($f['server']->requests);
+    $intentsBefore = count($f['db']->tables['paymos_refund_intent']);
+    $f['adapter']->callback(new WebhookEvent(array('event_id' => 'evt_dash_1', 'event_type' => 'withdrawal.created', 'data' => $data)), 'sandbox');
+    $f['adapter']->callback(new WebhookEvent(array('event_id' => 'evt_dash_2', 'event_type' => 'withdrawal.completed', 'data' => $data)), 'sandbox');
+    assertSameValue($requestsBefore, count($f['server']->requests), 'Dashboard refund must not trigger API calls.');
+    assertSameValue($intentsBefore, count($f['db']->tables['paymos_refund_intent']), 'Dashboard refund must not create a local refund intent.');
+    assertSameValue(1, count($f['native']->calls), 'Dashboard refund writes exactly one idempotent order history audit note.');
+    assertContainsValue('[paymos-dashboard-refund:wd_unbound]', $f['native']->calls[0][2], 'Audit note must include withdrawal marker.');
+    assertSameValue(5, $f['native']->calls[0][1], 'Audit note must preserve current order status.');
+    assertSameValue('0', $f['db']->tables['order'][0]['refunded_amount'], 'Dashboard refund must not alter refunded_amount.');
+    assertSameValue(17, $f['db']->tables['order'][0]['stock'], 'Dashboard refund must not alter stock.');
+
+    // Invalid scope or malformed IDs on Dashboard refund still fail closed.
+    $badEnv = $data; $badEnv['is_test'] = false;
+    opencart_refund_throws(static function () use ($f, $badEnv) {
+        $f['adapter']->callback(new WebhookEvent(array('event_type' => 'withdrawal.completed', 'data' => $badEnv)), 'sandbox');
+    }, 'refund_callback_scope_conflict');
+    $badProject = $data; $badProject['project_id'] = 'prj_foreign';
+    opencart_refund_throws(static function () use ($f, $badProject) {
+        $f['adapter']->callback(new WebhookEvent(array('event_type' => 'withdrawal.completed', 'data' => $badProject)), 'sandbox');
+    }, 'refund_callback_scope_conflict');
+    $badId = $data; $badId['withdrawal_id'] = '../bad id';
+    opencart_refund_throws(static function () use ($f, $badId) {
+        $f['adapter']->callback(new WebhookEvent(array('event_type' => 'withdrawal.completed', 'data' => $badId)), 'sandbox');
+    }, 'refund_callback_scope_conflict');
+
+    // Dashboard refund for an invoice not tracked locally acknowledges cleanly without touching unrelated orders.
+    $unknownInvoice = $data; $unknownInvoice['withdrawal_id'] = 'wd_unknown_inv'; $unknownInvoice['invoice_id'] = 'inv_not_local';
+    $f['adapter']->callback(new WebhookEvent(array('event_id' => 'evt_dash_unknown', 'event_type' => 'withdrawal.completed', 'data' => $unknownInvoice)), 'sandbox');
+    assertSameValue(1, count($f['native']->calls), 'Dashboard refund for untracked invoice must not add a note to unrelated orders.');
 }
 
 function test_opencart_refund_controller_refuses_unprotected_routes_before_storage_or_http()

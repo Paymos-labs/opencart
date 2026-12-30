@@ -70,7 +70,9 @@ final class CallbackProcessor
             $event = $verified->event();
 
             if (!$event->isInvoiceEvent()) {
-                if (strpos($event->type(), 'withdrawal.') === 0 && $event->invoiceId() !== '') {
+                $data = $event->toArray()['data'] ?? array();
+                if (strpos(strtolower($event->type()), 'withdrawal.') === 0 && is_array($data)
+                    && (($data['type'] ?? '') === 'refund' || $event->invoiceId() !== '')) {
                     $refundAdapter = $this->resolveRefundAdapter();
                     if ($refundAdapter === null) {
                         throw new \RuntimeException('refund_adapter_unavailable');
@@ -178,7 +180,6 @@ final class CallbackProcessor
 
         if (strpos($message, 'Webhook ') === 0
             || in_array($message, array(
-                'refund_unbound_requires_review',
                 'refund_callback_scope_conflict',
                 'refund_mapping_conflict',
                 'refund_invoice_snapshot_conflict',
@@ -387,6 +388,44 @@ final class CallbackProcessor
             return false;
         }
 
+        // Terminal non-paid order status guard (R8-A4-08): placed strictly
+        // after ACTION_NOTE_PAID_LATE and $rowIsFinal so late-payment notes on
+        // expired/cancelled orders remain unaffected. Cancelled or failed
+        // OpenCart orders must never be reopened by confirming/awaiting/cancel/
+        // fail/paid webhooks.
+        if ($this->isTerminalNonPaidOrderStatus($config, $order)) {
+            $currentStatusId = (int) $this->scalar($order, 'order_status_id', '0');
+            if ($action === StatusMapper::ACTION_PAYMENT_COMPLETE) {
+                $note = 'Paymos: payment arrived for an order already in a terminal non-paid status (status #'
+                    . $currentStatusId . '). Automatic reopen to paid was blocked; manual review required. Invoice: '
+                    . $event->invoiceId();
+                if (!$this->opencart->hasOrderHistoryNote((int) $row['opencart_order_id'], $note)) {
+                    $this->opencart->addOrderHistory(
+                        (int) $row['opencart_order_id'],
+                        $currentStatusId,
+                        $note,
+                        false,
+                        true
+                    );
+                }
+                $this->opencart->log('Paymos blocked automatic paid transition for a terminal non-paid order.', array(
+                    'order_id' => (int) $row['opencart_order_id'],
+                    'invoice' => $event->invoiceId(),
+                    'order_status_id' => $currentStatusId,
+                    'event_type' => $event->type(),
+                ));
+                return false;
+            }
+
+            $this->opencart->log('Paymos ignored non-payment event for an order already in a terminal non-paid status.', array(
+                'order_id' => (int) $row['opencart_order_id'],
+                'invoice' => $event->invoiceId(),
+                'order_status_id' => $currentStatusId,
+                'event_type' => $event->type(),
+            ));
+            return false;
+        }
+
 
         if ($action === StatusMapper::ACTION_PAYMENT_COMPLETE) {
             // The order total in the ORDER currency — the same conversion the
@@ -470,6 +509,31 @@ final class CallbackProcessor
             StatusMapper::ACTION_FAIL_ORDER,
             StatusMapper::ACTION_CANCEL_ORDER,
         ), true);
+    }
+
+    /**
+     * @param array<string, mixed> $order
+     */
+    private function isTerminalNonPaidOrderStatus(Config $config, array $order): bool
+    {
+        $currentStatusId = (int) $this->scalar($order, 'order_status_id', '0');
+        if ($currentStatusId <= 0) {
+            return false;
+        }
+
+        $pendingStatusId = (int) $config->statusId('pending');
+        if ($currentStatusId === $pendingStatusId) {
+            return false;
+        }
+
+        foreach (array('cancelled', 'failed') as $key) {
+            $statusId = (int) $config->statusId($key);
+            if ($statusId > 0 && $statusId !== $pendingStatusId && $currentStatusId === $statusId) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /**

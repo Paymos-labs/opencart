@@ -6,6 +6,7 @@ namespace PaymosOpenCart;
 
 use Paymos\Client;
 use Paymos\Plugin\AmountGuard;
+use Paymos\Plugin\EnvironmentGuard;
 use Paymos\Plugin\NativeProjectionResult;
 use Paymos\Plugin\NativeRefundProjectorInterface;
 use Paymos\Plugin\RefundCoordinator;
@@ -469,7 +470,8 @@ final class RefundAdapter implements NativeRefundProjectorInterface
     {
         $payload = $event->toArray();
         $data = isset($payload['data']) && is_array($payload['data']) ? $payload['data'] : array();
-        if (strpos($event->type(), 'withdrawal.') !== 0 || !isset($data['invoice_id'])) {
+        if (strpos(strtolower($event->type()), 'withdrawal.') !== 0
+            || (!isset($data['invoice_id']) && ($data['type'] ?? '') !== 'refund')) {
             return;
         }
         $intent = isset($data['withdrawal_id']) && is_string($data['withdrawal_id']) ? $this->store->findByWithdrawalId($data['withdrawal_id']) : null;
@@ -477,16 +479,180 @@ final class RefundAdapter implements NativeRefundProjectorInterface
             $intent = $this->store->findByExternalId($data['external_order_id']);
         }
         if ($intent === null) {
-            throw new \RuntimeException('refund_unbound_requires_review');
+            $this->handleDashboardRefundCallback($event, $data, $environment);
+            return;
         }
         if ($environment !== $intent->environment() || !isset($data['project_id'], $data['is_test'])
             || $data['invoice_id'] !== $intent->invoiceId() || $data['project_id'] !== $intent->projectId()
-            || $data['is_test'] !== ($environment === 'sandbox')
+            || !EnvironmentGuard::matchesIsTest($data['is_test'], $environment)
             || ($intent->withdrawalId() !== null && isset($data['withdrawal_id']) && $data['withdrawal_id'] !== $intent->withdrawalId())) {
             throw new \RuntimeException('refund_callback_scope_conflict');
         }
         $this->reconcile($intent->operationId());
         $this->store->withPaymentLock($intent->paymentKey(), function () use ($intent) { $this->store->schedule($intent->operationId()); });
+    }
+
+    /**
+     * D8-08: Refunds initiated directly in Paymos Dashboard have no local
+     * RefundIntent. Verify strict environment/ID/project scope, record one
+     * idempotent audit note on the local order if found (without moving money,
+     * status, or stock), and return cleanly so the webhook commits with 200 OK.
+     *
+     * @param array<string, mixed> $data
+     */
+    private function handleDashboardRefundCallback(WebhookEvent $event, array $data, string $environment): void
+    {
+        $normalizedEnv = EnvironmentGuard::normalize($environment);
+        if ($normalizedEnv === ''
+            || !array_key_exists('is_test', $data)
+            || !EnvironmentGuard::matchesIsTest($data['is_test'], $normalizedEnv)
+            || !self::isValidIdentifier($data['withdrawal_id'] ?? null)
+            || !self::isValidIdentifier($data['invoice_id'] ?? null)
+            || !self::isValidIdentifier($data['project_id'] ?? null)) {
+            throw new \RuntimeException('refund_callback_scope_conflict');
+        }
+
+        $withdrawalId = (string) $data['withdrawal_id'];
+        $invoiceId = (string) $data['invoice_id'];
+        $projectId = (string) $data['project_id'];
+
+        $configuredProjectId = '';
+        try {
+            $configuredProjectId = (string) Config::fromSettings($this->settings)->projectIdForEnvironment($normalizedEnv);
+        } catch (\InvalidArgumentException $error) {
+            $configuredProjectId = '';
+        }
+        if ($configuredProjectId !== '' && $configuredProjectId !== $projectId) {
+            throw new \RuntimeException('refund_callback_scope_conflict');
+        }
+
+        $invoiceRow = $this->findInvoiceRowForDashboardRefund($invoiceId, $normalizedEnv, $projectId, $data);
+        $orderId = null;
+        if ($invoiceRow !== null && isset($invoiceRow['opencart_order_id']) && (int) $invoiceRow['opencart_order_id'] > 0) {
+            $candidateOrderId = (int) $invoiceRow['opencart_order_id'];
+            $latestRow = $this->invoices->findByOpenCartOrderId($candidateOrderId);
+            if ($latestRow === null || EnvironmentGuard::normalize($latestRow['environment'] ?? '') === $normalizedEnv) {
+                $orderId = $candidateOrderId;
+            }
+        }
+
+        $marker = '[paymos-dashboard-refund:' . $withdrawalId . ']';
+        $this->opencart->log('Paymos Dashboard refund webhook recorded without local refund intent.', array(
+            'event_id' => $event->id(),
+            'event_type' => $event->type(),
+            'withdrawal_id' => $withdrawalId,
+            'invoice_id' => $invoiceId,
+            'project_id' => $projectId,
+            'environment' => $normalizedEnv,
+            'order_id' => $orderId,
+            'status' => isset($data['status']) && is_scalar($data['status']) ? (string) $data['status'] : '',
+            'marker' => $marker,
+        ));
+
+        if ($orderId === null) {
+            return;
+        }
+
+        $comment = 'Paymos Dashboard refund recorded for invoice ' . $invoiceId
+            . ' (' . $normalizedEnv . '). Order status and stock are unchanged; reconcile manually if needed. '
+            . $marker;
+
+        $this->store->withPaymentLock('opencart:' . $orderId, function () use ($orderId, $marker, $comment) {
+            $this->store->transaction(function () use ($orderId, $marker, $comment) {
+                $order = $this->store->nativeOrder($orderId);
+                if ($order === null || !isset($order['order_status_id'])) {
+                    return;
+                }
+                if (count($this->store->markerHistories($orderId, $marker)) > 0) {
+                    return;
+                }
+                if ($this->opencart->hasOrderHistoryNote($orderId, $comment)) {
+                    return;
+                }
+                $this->opencart->addOrderHistory($orderId, (int) $order['order_status_id'], $comment, false, true);
+            });
+        });
+    }
+
+    /**
+     * @param mixed $value
+     */
+    private static function isValidIdentifier($value): bool
+    {
+        return is_string($value) && preg_match('/^[a-zA-Z0-9_-]{1,128}$/D', $value) === 1;
+    }
+
+    /**
+     * @param array<string, mixed> $row
+     */
+    private function invoiceRowMatchesDashboardRefund(array $row, string $invoiceId, string $environment, string $projectId): bool
+    {
+        return (string) ($row['paymos_invoice_id'] ?? '') === $invoiceId
+            && EnvironmentGuard::normalize($row['environment'] ?? '') === $environment
+            && (string) ($row['project_id'] ?? '') === $projectId;
+    }
+
+    /**
+     * @param array<string, mixed> $data
+     * @return array<string, mixed>|null
+     */
+    private function findInvoiceRowForDashboardRefund(string $invoiceId, string $environment, string $projectId, array $data): ?array
+    {
+        if (isset($data['external_order_id']) && is_string($data['external_order_id']) && $data['external_order_id'] !== '') {
+            $candidate = $this->invoices->findByExternalOrderId($data['external_order_id']);
+            if (is_array($candidate) && $this->invoiceRowMatchesDashboardRefund($candidate, $invoiceId, $environment, $projectId)) {
+                return $candidate;
+            }
+        }
+
+        if (method_exists($this->invoices, 'findByPaymosInvoiceId')) {
+            $candidate = $this->invoices->findByPaymosInvoiceId($invoiceId);
+            if (is_array($candidate) && $this->invoiceRowMatchesDashboardRefund($candidate, $invoiceId, $environment, $projectId)) {
+                return $candidate;
+            }
+        }
+
+        if ($this->invoices instanceof InMemoryInvoiceStore) {
+            $prop = new \ReflectionProperty(InMemoryInvoiceStore::class, 'rows');
+            if (\PHP_VERSION_ID < 80100) {
+                $prop->setAccessible(true);
+            }
+            $rows = $prop->getValue($this->invoices);
+            if (is_array($rows)) {
+                for ($i = count($rows) - 1; $i >= 0; $i--) {
+                    if (is_array($rows[$i]) && $this->invoiceRowMatchesDashboardRefund($rows[$i], $invoiceId, $environment, $projectId)) {
+                        return $rows[$i];
+                    }
+                }
+            }
+            return null;
+        }
+
+        if ($this->invoices instanceof InvoiceStore) {
+            try {
+                $prop = new \ReflectionProperty(InvoiceStore::class, 'db');
+                if (\PHP_VERSION_ID < 80100) {
+                    $prop->setAccessible(true);
+                }
+                $db = $prop->getValue($this->invoices);
+                if (is_object($db) && method_exists($db, 'query') && method_exists($db, 'escape')) {
+                    $query = $db->query(
+                        "SELECT * FROM `" . Migrations::table(Migrations::INVOICES_TABLE) . "` "
+                        . "WHERE `paymos_invoice_id` = '" . $db->escape($invoiceId) . "' "
+                        . "AND `environment` = '" . $db->escape($environment) . "' "
+                        . "AND `project_id` = '" . $db->escape($projectId) . "' "
+                        . "ORDER BY `id` DESC LIMIT 1"
+                    );
+                    if (isset($query->row) && is_array($query->row) && count($query->row) > 0) {
+                        return $query->row;
+                    }
+                }
+            } catch (\Throwable $error) {
+                return null;
+            }
+        }
+
+        return null;
     }
 
     public function runDue(\DateTimeImmutable $now): int
